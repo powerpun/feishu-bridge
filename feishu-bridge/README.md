@@ -13,7 +13,7 @@
 **环境要求**：
 - Node.js >= 18.0.0（代码使用内置 `fetch` 和 `AbortSignal.timeout`）
 - 局域网环境（桥和 client 在同一网段）
-- 飞书开放平台账号（桥需要连接飞书 API）
+- 飞书开放平台账号（桥需要连接飞书 API；建应用、appSecret 与长连接配置见根 README「飞书应用与 appSecret」）
 
 **平台兼容性**：
 - 桥（Server）：macOS ✅ / Linux ✅ / Windows ⚠️（未充分测试）
