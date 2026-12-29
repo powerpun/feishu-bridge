@@ -1,0 +1,24 @@
+# Changelog
+
+## 2026-12-29 — public release
+
+- License: standard MIT (SPDX: `MIT`), no additional terms; root and skill-level LICENSE files match.
+
+- Bridge HTTP authentication is on by default: a random token is generated on first start,
+  malformed token files fail closed, and no silent downgrade to "no auth".
+- All clients (CLI, Pi extension, remote agent) send `Authorization: Bearer` via
+  `PI_BRIDGE_TOKEN`; workspace hints are enforced on workspace-scoped endpoints.
+- Inject endpoint requires `PI_FEISHU_INJECT_TOKEN`; inject URLs are validated against
+  link-local/metadata addresses and a configurable port range.
+- Alias endpoints require authentication; config-page user updates are restricted to self;
+  login attempts are rate-limited; user creation uses a field allowlist.
+- First-start credentials (bridge token and config-page password) are random and printed once;
+  `PI_FEISHU_BOOTSTRAP_PASSWORD` supports automated deployment.
+- SDK version pinned; runtime cache path and capability detection are configurable.
+- Added real HTTP negative tests wired into selftest and `pack.sh --verify`, plus a
+  sensitive-string scan gate.
+- Removed internal hostnames, paths, identity details and runtime artifacts from the
+  distributed tree; neutralized archive metadata.
+- Documentation: added `SECURITY.md`, root README with a runnable quick start, and MIT license metadata.
+
+Earlier iterations are not tracked in this public history.

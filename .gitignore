@@ -1,0 +1,18 @@
+# runtime credentials & state — never commit
+.secrets/
+**/.secrets/
+.state/
+**/.state/
+.pi/
+**/.pi/
+*.log
+logs/
+
+# generated deliverables
+deliver/
+*.tar.gz
+*.zip
+
+# deps / OS
+node_modules/
+.DS_Store
