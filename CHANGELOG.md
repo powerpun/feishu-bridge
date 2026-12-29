@@ -3,6 +3,7 @@
 ## 2026-12-29 — public release
 
 - License: standard MIT (SPDX: `MIT`), no additional terms; root and skill-level LICENSE files match.
+- Docs: state test scope up front — personal LAN, Windows/macOS/Linux clients, bridge on macOS; multi-account scenarios not deeply tested.
 
 - Bridge HTTP authentication is on by default: a random token is generated on first start,
   malformed token files fail closed, and no silent downgrade to "no auth".

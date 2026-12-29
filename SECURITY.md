@@ -1,9 +1,10 @@
 # Security policy & model
 
-> **Status: alpha / self-hosted.** This project is intended for personal use on a trusted LAN.
+> **Status: alpha / self-hosted.** Tested only on a personal LAN across Windows, macOS and Linux,
+> with the bridge deployed on macOS; multi-account scenarios have not been deeply tested.
 > It has not been end-to-end validated against a production Feishu workspace, a real Pi host,
-> or a multi-machine LAN deployment. Do not expose ports 8799 (bridge HTTP), 8798 (UDP discovery)
-> or 8899 (inject endpoint) to the public Internet.
+> or multi-bridge / large-scale deployments. Do not expose ports 8799 (bridge HTTP),
+> 8798 (UDP discovery) or 8899 (inject endpoint) to the public Internet.
 
 ## Trust model
 
