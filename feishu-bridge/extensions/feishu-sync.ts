@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import dgram from 'node:dgram';
 import path from 'node:path';
+import crypto from 'node:crypto';
 // ★ 2026-12-27 SessionManager 必须**静态 import**：pi 加载器把这些包映射到自己的副本，
 //   但动态 import（await import）走 Node 默认解析 → 找不到包 ✗（/switch 一直失败的根因）
 import { SessionManager } from '@earendil-works/pi-coding-agent';
@@ -92,7 +93,8 @@ export function discoverBridge(timeoutMs = 2500) {
     sock.on('message', (buf, rinfo) => {
       try {
         const m = JSON.parse(String(buf));
-        if (m && m.service === DISCOVERY_SERVICE && m.reply) finish({ ip: rinfo.address, port: m.port || 8799, name: m.name || '', agents: m.agents ?? null });
+        // ★ Round B.2 (A.8, H-1): 发现应答不再带 token（杀局域网明文 token 广播）——身份走注册签名 reg-v1
+        if (m && m.service === DISCOVERY_SERVICE && m.reply) finish({ ip: rinfo.address, port: m.port || 8799, name: m.name || '', agents: m.agents ?? null, bridgeKey: m.bridgeKey || null });
       } catch { /* 不是我们的包 */ }
     });
     sock.on('error', () => finish(null));
@@ -120,9 +122,20 @@ export default function (pi) {
   // 是否正在跑任务：sendUserMessage 不带 deliverAs 在 streaming 时会被拒，
   // 而该错误被 core 吞成 extension error（HTTP 依旧 200）→ 消息静默丢失 ✗
   let busy = false;
+  // ★ 2026-12-30 结论3修复（agent_settled 自reload模式）：busy 时 /reload 不再「拒绝」而是「挂起」。
+  //   agent_settled = run 结束（docs/extensions.md:333-336），settled 后派发 /reload-self——
+  //   不再依赖活跃期 sendUserMessage 排队（实测会被静默丢失：2026-12-30 19:38 ACK 但始终未生效）
+  let pendingReload = false;
   try {
     pi.on('agent_start', () => { busy = true; });
-    pi.on('agent_settled', () => { busy = false; });
+    pi.on('agent_settled', () => {
+      busy = false;
+      if (pendingReload) {
+        pendingReload = false; // 单次触发：即清，防 settled→send→settled 无限循环
+        try { pi.sendUserMessage('/reload-self', { expandPromptTemplates: true }); }
+        catch (e) { logErr(`settled 派发 reload 失败：${e.message}`); }
+      }
+    });
   } catch { /* 老版本没有这两个事件 */ }
   // 会话别名（让飞书能 @别名 路由到这个窗口 ✓）
   //   2026-12 改：**每个会话一份** —— `<cwd>/.pi/feishu-alias/<pid>`；
@@ -144,13 +157,13 @@ export default function (pi) {
   async function pullLoop() {
     while (!pullStop) {
       try {
-        const r = await fetch(`${BRIDGE_URL}/pull?workspace=${encodeURIComponent(WORKSPACE)}&wait=40`, {
+        const r = await fetch(`${BRIDGE_URL}/pull?workspace=${encodeURIComponent(WORKSPACE)}&wait=40&port=${encodeURIComponent(String(bound || ''))}`, {
           headers: bridgeHeaders(), signal: AbortSignal.timeout(55_000),
         });
         const j = await r.json().catch(() => ({}));
         if (j && j.text) {
           log(`pull 拉到消息（${String(j.text).length} 字，id=${j.id}）→ 注入当前会话`);
-          const out = await deliverIncoming(String(j.text), { chat_id: j.chat_id });
+          const out = await deliverIncoming(String(j.text), { chat_id: j.chat_id, image_b64: j.image?.b64, image_mime: j.image?.mime });
           if (out.status === 200) {
             // ★ BUG-06 修复：注入成功 → 调用 /ack 确认
             try {
@@ -281,6 +294,8 @@ export default function (pi) {
     } catch { /* 读不到就算了 */ }
     return '';
   }
+  // ★ 时序说明（P3 复核）：regFile 在下方 L~1190 声明，本函数只在 exit（L~1200 注册，晚于 regFile 初始化）
+  //   或运行时 handler 里被调用 → 任何调用时刻 regFile 均已初始化，TDZ 不会触发（Windows 侧疑虑已排除）
   function unpublish() { try { fs.unlinkSync(regFile); } catch {} }
 
   // ——— 注册到局域网飞书桥（POST /register）———
@@ -288,10 +303,109 @@ export default function (pi) {
   // 桥在本机 → 用 127.0.0.1；桥在别的机器 → 用本机局域网 IP（否则对方连不回来）
   let BRIDGE_URL = (process.env.PI_BRIDGE_URL || 'http://127.0.0.1:8799').replace(/\/+$/, '');
   // 桥启用鉴权后，所有发往桥的请求统一带 Bearer；未设 token 时与无鉴权桥兼容。
-  const BRIDGE_TOKEN = (process.env.PI_BRIDGE_TOKEN || '').trim();
+  // ★ 2026-12-30 修复：改为 let，允许从 UDP 发现响应自动更新 token
+  let BRIDGE_TOKEN = (process.env.PI_BRIDGE_TOKEN || '').trim();
+  
+  // ★ 2026-12-30 修复：客户端使用 SSH 密钥对，无需手动配置 PI_BRIDGE_TOKEN
+  //   原理：客户端生成 SSH 密钥对 → 注册时发送公钥 → 桥存储公钥 → 后续请求用私钥签名
+  // ★ 2026-12-30 P1 修复（Windows 侧验收报告实测复现）：密钥按 workspace 隔离。
+  //   旧：同机所有窗口共用 ~/.pi/feishu-bridge/ssh-key.feishu → CLIENT_TOKEN（公钥指纹）相同
+  //   → 桥侧 authTokens[指纹]→workspace 被各窗口注册互相覆盖 → 非最后登记者
+  //   发起 pi-to-pi 报 403 "token workspace mismatch"。
+  //   新：ssh-key.feishu-<workspace>-<cwd哈希8位> → 每窗口独立身份，指纹互不覆盖。
+  //   旧共享密钥文件保留不用（无需迁移，各窗口首次加载自动生成新钥并重新注册）。
+  const SSH_KEY_DIR = path.join(os.homedir(), '.pi', 'feishu-bridge');
+  const WS_KEY_TAG = `${String(WORKSPACE).replace(/[^A-Za-z0-9._-]/g, '_') || 'default'}-${crypto.createHash('sha256').update(process.cwd()).digest('hex').slice(0, 8)}`;
+  const SSH_PRIVATE_KEY_FILE = path.join(SSH_KEY_DIR, `ssh-key.feishu-${WS_KEY_TAG}`);
+  const SSH_PUBLIC_KEY_FILE = path.join(SSH_KEY_DIR, `ssh-key.feishu-${WS_KEY_TAG}.pub`);
+  
+  function loadOrGenerateSSHKeyPair() {
+    try {
+      // 尝试加载现有密钥对
+      if (fs.existsSync(SSH_PRIVATE_KEY_FILE) && fs.existsSync(SSH_PUBLIC_KEY_FILE)) {
+        const privateKey = fs.readFileSync(SSH_PRIVATE_KEY_FILE, 'utf8');
+        const publicKey = fs.readFileSync(SSH_PUBLIC_KEY_FILE, 'utf8');
+        if (privateKey && publicKey) {
+          // ★ 2026-12-30 修复：验证密钥类型必须是 RSA（不是 Ed25519）
+          //   旧版本使用 Ed25519（用于签名），新版本使用 RSA（用于加密）
+          //   如果检测到 Ed25519 密钥，删除并重新生成 RSA 密钥
+          if (privateKey.includes('BEGIN PRIVATE KEY') && publicKey.includes('BEGIN PUBLIC KEY')) {
+            // 检查是否是 RSA 密钥（RSA 密钥的 PEM 包含 'RSA PRIVATE KEY' 或 'PRIVATE KEY' 且公钥包含 'PUBLIC KEY'）
+            // Ed25519 密钥的 DER 前缀是 MC4CAQAwBQYDK2Vw，RSA 密钥的 DER 前缀是 MIGBAgEAMGoGCSqGSIb3DQEB
+            // 简单检查：尝试解析为 RSA 密钥，如果失败则重新生成
+            try {
+              crypto.createPublicKey(publicKey);
+              crypto.createPrivateKey(privateKey);
+              // 如果能解析，再检查是否是 RSA
+              const keyObject = crypto.createPrivateKey(privateKey);
+              const keyType = keyObject.asymmetricKeyType;
+              if (keyType === 'rsa') {
+                // ★ B-10 修复：公私钥必须成对——旧代码只分别验证可解析，
+                //   两文件漂移（.pub 损坏/旧钥残留）→ 桥用 A 加密、本机用 B 解密 → oaep decoding error（根因）
+                try {
+                  const derivedPub = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'pem' });
+                  if (derivedPub.trim() !== publicKey.trim()) {
+                    console.error('[feishu-sync] 密钥对不匹配：.pub 与私钥不一致——以私钥为准修复 .pub');
+                    try { fs.writeFileSync(SSH_PUBLIC_KEY_FILE, derivedPub, { mode: 0o644 }); } catch {}
+                    return { privateKey, publicKey: derivedPub };
+                  }
+                } catch {}
+                return { privateKey, publicKey };
+              } else {
+                // 不是 RSA 密钥（可能是 Ed25519），删除并重新生成
+                try { fs.unlinkSync(SSH_PRIVATE_KEY_FILE); } catch {}
+                try { fs.unlinkSync(SSH_PUBLIC_KEY_FILE); } catch {}
+              }
+            } catch (e) {
+              // 解析失败，删除并重新生成
+              try { fs.unlinkSync(SSH_PRIVATE_KEY_FILE); } catch {}
+              try { fs.unlinkSync(SSH_PUBLIC_KEY_FILE); } catch {}
+            }
+          }
+        }
+      }
+    } catch {};
+    
+    // 生成新的 SSH 密钥对（Ed25519）
+    try {
+      fs.mkdirSync(SSH_KEY_DIR, { recursive: true });
+      // ★ 2026-12-30 修复：使用 RSA 密钥对（用于加密），而不是 Ed25519（用于签名）
+      const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+      });
+      fs.writeFileSync(SSH_PRIVATE_KEY_FILE, privateKey, { mode: 0o600 });
+      fs.writeFileSync(SSH_PUBLIC_KEY_FILE, publicKey, { mode: 0o644 });
+      return { privateKey, publicKey };
+    } catch (e) {
+      // 不使用 logErr，因为此时还未定义
+      return null;
+    }
+  }
+  
+  const SSH_KEY_PAIR = loadOrGenerateSSHKeyPair();
+  
+  // 计算公钥指纹（SHA256），作为认证 token
+  function computePublicKeyFingerprint(publicKeyPem) {
+    if (!publicKeyPem) return '';
+    try {
+      // 从 PEM 提取公钥并计算 SHA256 指纹
+      const hash = crypto.createHash('sha256').update(publicKeyPem).digest('base64');
+      return hash;
+    } catch {
+      return '';
+    }
+  }
+  
+  const CLIENT_TOKEN = computePublicKeyFingerprint(SSH_KEY_PAIR?.publicKey || '');
+  const CLIENT_PRIVATE_KEY = SSH_KEY_PAIR?.privateKey || '';
   const bridgeHeaders = (extra = {}) => {
     const h = { ...extra };
-    if (BRIDGE_TOKEN) h['Authorization'] = `Bearer ${BRIDGE_TOKEN}`;
+    // ★ 2026-12-30 修复：使用 SSH 密钥指纹作为 token，无需手动配置 PI_BRIDGE_TOKEN
+    //   如果设置了 PI_BRIDGE_TOKEN，使用它；否则使用 SSH 密钥指纹
+    const token = BRIDGE_TOKEN || CLIENT_TOKEN;
+    if (token) h['Authorization'] = `Bearer ${token}`;
     return h;
   };
   // ★ 桥应该**自动发现**（设计初衷）：没显式给 PI_BRIDGE_URL 时，本机找不到桥就用 UDP 探测局域网
@@ -306,6 +420,10 @@ export default function (pi) {
     const d = await discoverBridge();
     if (!d) { logErr('UDP 发现飞书桥失败（本机没有桥，局域网也没应答）'); return; }
     BRIDGE_URL = `http://${d.ip}:${d.port}`;
+    // ★ Round B Step2（A.7）：发现应答带桥身份公钥 → TOFU 缓存（register 应答还有一道双保险）
+    if (d.bridgeKey) tofuBridgeKey(d.bridgeKey, 'UDP发现');
+    // ★ Round B.2 (A.8, H-1): 发现不再自动获取 token——Bearer 一律用本机公钥指纹（bridgeHeaders 回退 CLIENT_TOKEN），
+    //   注册身份走签名自证（reg-v1）。共享 token 不再下发到局域网。
     logErr(`UDP 发现飞书桥：${BRIDGE_URL}（${d.name}，agents=${d.agents}）`);
     // 桥在别的机器上 → 端点必须绑网卡地址，否则桥投递不进来（原来是 127.0.0.1 = 只能自己连自己）
     // ★ 必须等重绑真正完成（server.close + 重新 listen 回调）再注册：
@@ -317,7 +435,71 @@ export default function (pi) {
     }
     registerToBridge(bound);
   }, 1500);
-  const INJECT_TOKEN = process.env.PI_FEISHU_INJECT_TOKEN || '';
+  // ★ 2026-12-30 修复：自动生成 INJECT_TOKEN，无需手动设置 PI_FEISHU_INJECT_TOKEN
+  //   原理：客户端生成随机 token → 注册时发给桥 → 桥存储 → 注入时发送 token
+  //   这样用户无需手动设置 PI_FEISHU_INJECT_TOKEN
+  const INJECT_TOKEN_FILE = path.join(os.homedir(), '.pi', 'feishu-bridge', 'inject-token');
+  function loadOrGenerateInjectToken() {
+    try {
+      if (fs.existsSync(INJECT_TOKEN_FILE)) {
+        const t = fs.readFileSync(INJECT_TOKEN_FILE, 'utf8').trim();
+        if (t) return t;
+      }
+    } catch {};
+    // 生成随机 token
+    const token = crypto.randomBytes(24).toString('hex');
+    try {
+      fs.mkdirSync(path.dirname(INJECT_TOKEN_FILE), { recursive: true });
+      fs.writeFileSync(INJECT_TOKEN_FILE, token, { mode: 0o600 });
+    } catch (e) {
+      // 不使用 logErr，因为此时还未定义
+    }
+    return token;
+  }
+  const INJECT_TOKEN = process.env.PI_FEISHU_INJECT_TOKEN || loadOrGenerateInjectToken();
+
+  // ★ Round B Step2（A.7，P0-1 杀）：桥公钥 TOFU 缓存（SSH known_hosts 语义）。
+  //   首次发现/注册应答时缓存桥身份公钥 → /inject 远程投递必须带桥签名，token 仅限回环。
+  //   公钥变化 → 拒投递 + 大声报警（桥重建或 MITM）；手动恢复 = 删 BRIDGE_KEY_FILE 后重启重新 TOFU。
+  const BRIDGE_KEY_FILE = path.join(os.homedir(), '.pi', 'feishu-bridge', 'bridge-key.pub');
+  let trustedBridgeKey = null;
+  let bridgeKeyLoaded = false;
+  let lastKeyAlarm = '';
+  const loadTrustedBridgeKey = () => {
+    if (!bridgeKeyLoaded) {
+      bridgeKeyLoaded = true;
+      try { trustedBridgeKey = fs.readFileSync(BRIDGE_KEY_FILE, 'utf8').trim() || null; } catch { trustedBridgeKey = null; }
+    }
+    return trustedBridgeKey;
+  };
+  const bridgeKeyFpr = (pem) => crypto.createHash('sha256').update(pem).digest('hex');
+  const tofuBridgeKey = (pem, source) => {
+    const p = String(pem || '').trim();
+    if (!p.includes('BEGIN PUBLIC KEY')) return false;
+    const cached = loadTrustedBridgeKey();
+    if (!cached) {
+      try {
+        fs.mkdirSync(path.dirname(BRIDGE_KEY_FILE), { recursive: true });
+        fs.writeFileSync(BRIDGE_KEY_FILE, p + '\n', { mode: 0o600 });
+        try { fs.chmodSync(BRIDGE_KEY_FILE, 0o600); } catch { /* 创建时已 600 */ }
+        trustedBridgeKey = p;
+        bridgeKeyLoaded = true;
+        logErr(`已信任桥身份公钥（TOFU，来源=${source}）指纹 SHA256:${bridgeKeyFpr(p)}`);
+        return true;
+      } catch (e) { logErr(`桥公钥缓存写入失败 ${BRIDGE_KEY_FILE}: ${e.message}`); return false; }
+    }
+    if (cached !== p) {
+      const fpr = bridgeKeyFpr(p);
+      if (fpr !== lastKeyAlarm) {
+        lastKeyAlarm = fpr;
+        logErr(`⚠️ 桥身份公钥不一致！(新指纹 SHA256:${fpr}) — 可能桥重建或中间人攻击。拒绝该桥投递；人工核对后删 ${BRIDGE_KEY_FILE} 重启重新 TOFU`);
+      }
+      return false;
+    }
+    return true;
+  };
+  // /inject 验签重放缓存（sig → 过期时刻）；5000 条封顶，先清过期再全清
+  const injectSeen = new Map();
   let bridgeState = null; // 'ok' | 'down' | null(未试过)
   // ★ BUG-1（2026-12-05 实测）：多网卡机器上 os.networkInterfaces() 第一张可能是
   //   Hyper-V/WSL 虚拟网卡（172.24.x）→ 注册给桥的 injectUrl 对方根本连不上 ✗
@@ -382,6 +564,45 @@ export default function (pi) {
     } catch { /* 桥不在就算了 */ }
   }
 
+  // ★ 2026-12-30 新增：pi-to-pi 消息发送（通过桥中转）
+  async function sendToPi(toWorkspace, text, chatId) {
+    try {
+      // ★ Round B Step1（A.7，P0-2 冒充杀）：发件人签名——桥用本机已注册 SSH 公钥严格验（无宽限）。
+      //   text 截断与桥侧一致（20000）→ 两边规范串对齐；token 字段删除（签名才是身份门）。
+      if (!SSH_KEY_PAIR) return { ok: false, error: 'no SSH keypair — cannot sign pi-to-pi (client broken?)' };
+      const p2pText = String(text).slice(0, 20000);
+      const p2pTs = Date.now();
+      const p2pCanon = `pi2p-v1\n${WORKSPACE}\n${toWorkspace}\n${p2pText}\n${p2pTs}`;
+      const p2pSig = crypto.createSign('RSA-SHA256').update(p2pCanon, 'utf8').sign(SSH_KEY_PAIR.privateKey).toString('base64');
+      const r = await fetch(`${BRIDGE_URL}/pi-to-pi`, {
+        method: 'POST',
+        headers: bridgeHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({
+          from_workspace: WORKSPACE,
+          to_workspace: toWorkspace,
+          text: p2pText,
+          chat_id: chatId || 'pi-to-pi',
+          sig: p2pSig,
+          ts: p2pTs,
+        }),
+        // ★ 2026-12-30 审计修复 P2：超时对齐——客户端等待必须 > 桥转发超时（20s），
+        //   否则桥还在等目标、客户端已放弃 → 消息迟到但显示失败
+        signal: AbortSignal.timeout(25000), // 25s > 桥侧 20s
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        log(`pi-to-pi 消息发送成功：${WORKSPACE} → ${toWorkspace}`);
+        return { ok: true, reply: j.reply || '' };
+      } else {
+        logErr(`pi-to-pi 消息发送失败：${j.error || r.status}`);
+        return { ok: false, error: j.error || r.status };
+      }
+    } catch (e) {
+      logErr(`pi-to-pi 消息发送异常：${e.message}`);
+      return { ok: false, error: e.message };
+    }
+  }
+
   async function registerToBridge(port) {
     if (!port) return;
     const localBridge = /^https?:\/\/(127\.0\.0\.1|localhost)\b/.test(BRIDGE_URL);
@@ -391,6 +612,13 @@ export default function (pi) {
     const host = localBridge ? '127.0.0.1' : (lanIp() || '127.0.0.1');
     if (!host) return;
     const injectUrl = `http://${host}:${port}/inject`;
+    // ★ Round B.2 (A.8, H-2): 注册自证——用 workspace SSH 私钥签 reg-v1 规范串（桥按端点绑定公钥验）。
+    //   已存在端点 → 公钥须与绑定一致+验签通过；新端点 → 自带公钥自验签后绑定。无需共享 token。
+    const regTs = Date.now();
+    const regSig = SSH_KEY_PAIR
+      ? crypto.createSign('RSA-SHA256').update(`reg-v1\n${WORKSPACE}\n${injectUrl}\n${regTs}`, 'utf8').sign(SSH_KEY_PAIR.privateKey).toString('base64')
+      : '';
+    if (!regSig) logErr('⚠️ 缺少 SSH 密钥对，无法签名注册——新桥(A.8+)会拒绝无签名注册（仅 legacy Bearer 路径可过）');
     // ★ BUG-07 修复：session_id 用于多会话路由（必须在 fetch 对象外定义）
     const sessionId = sessionName || `${WORKSPACE}.${process.pid}`;
     try {
@@ -401,17 +629,26 @@ export default function (pi) {
           workspace: WORKSPACE,
           session_id: sessionId, // 新增：session 唯一标识
           injectUrl,
-          token: INJECT_TOKEN || undefined,
+          // ★ Round B Step2（A.7）：不再上报 INJECT_TOKEN——远程 /inject 只认桥签名，token 仅限回环；
+          //   去掉了 P0-1 的明文过网面（桥侧过渡兼容：老 client 仍上报，投递继续带密文内 token）
           alias: alias || undefined,
           session: sessionName || undefined, // 兼容旧字段
           // 能力位：让桥/别的机器看清"这台能不能开网页 AI"（BUG-B）
           caps: detectCaps(),
+          // ★ 2026-12-30 修复：SSH 密钥自注册，桥自动接受 → 无需手动配置 PI_BRIDGE_TOKEN
+          client_token: CLIENT_TOKEN,
+          ssh_public_key: SSH_KEY_PAIR?.publicKey || undefined,
+          // ★ Round B.2 (A.8, H-2): 注册签名自证（替代共享 token；桥按端点绑定公钥验签）
+          sig: regSig || undefined,
+          ts: regTs,
         }),
       });
       const j = await r.json().catch(() => ({}));
       if (r.ok && j.ok) {
         if (bridgeState !== 'ok') log(`已注册到飞书桥 ${BRIDGE_URL}（workspace=${WORKSPACE} → ${injectUrl}）`);
         bridgeState = 'ok';
+        // ★ Round B Step2：注册应答带桥身份公钥 → TOFU 缓存（主保险，每次心跳都会经这里）
+        if (j.bridgeKey) tofuBridgeKey(j.bridgeKey, 'register应答');
         // ★ 2026-12-27 别名持久化：注册成功后把别名存到桥（pi 重启后能恢复）
         if (alias) saveAliasToBridge(alias).catch(() => {});
         // ★ 全局别名冲突提示（2026-12-25）：桥回 aliasConflict → 告诉用户这别名被谁占了
@@ -422,6 +659,21 @@ export default function (pi) {
       } else {
         if (bridgeState !== 'down') logErr(`注册到飞书桥失败：HTTP ${r.status}（桥在跑吗？${BRIDGE_URL}/health）`);
         bridgeState = 'down';
+        // ★ 2026-12-30 修复：401/403 也触发重新发现（桥重启后 token 变了，需要重新发现）
+        //   原来只在 catch 分支（网络错误）才触发重发现，401 错误不会触发 → 桥重启后 client 永远连不上 ✗
+        if (r.status === 401 || r.status === 403) {
+          if (!rediscovertInFlight) {
+            rediscovertInFlight = true;
+            discoverBridge().then((d) => {
+              rediscovertInFlight = false;
+              if (d && `http://${d.ip}:${d.port}` !== BRIDGE_URL) {
+                BRIDGE_URL = `http://${d.ip}:${d.port}`;
+                // ★ Round B.2 (A.8, H-1): 重发现不再更新 token——身份走注册签名，Bearer 用本机指纹
+                logErr(`401/403 后重新发现桥：${BRIDGE_URL}（${d.name}）→ 下次心跳重试`);
+              }
+            }).catch(() => { rediscovertInFlight = false; });
+          }
+        }
       }
     } catch (e) {
       if (bridgeState !== 'down') logErr(`注册到飞书桥失败：${e.code || e.message}（没有桥也正常，是可选组件）`);
@@ -435,6 +687,7 @@ export default function (pi) {
           rediscovertInFlight = false;
           if (d && `http://${d.ip}:${d.port}` !== BRIDGE_URL) {
             BRIDGE_URL = `http://${d.ip}:${d.port}`;
+            // ★ Round B.2 (A.8, H-1): 重发现不再更新 token——身份走注册签名，Bearer 用本机指纹
             logErr(`心跳失败后重新发现桥：${BRIDGE_URL}（${d.name}）→ 下次心跳重试`);
           }
         }).catch(() => { rediscovertInFlight = false; });
@@ -625,9 +878,143 @@ export default function (pi) {
   });
 
   // ★ 2026-12-25 pull 模式：把「收到文本 → 注入当前会话」抽成可复用函数
+  // ── 协作闭环 v2（2026-12-30）：目标驱动结束 ────────────────────────
+  // 结束标志 = 用户定的目标：回复到达 ≠ done（进 awaiting-eval 等评估）；
+  // 只有显式 collab-done（目标达成）/ collab-cancel（放弃）才关闭——系统绝不自动关。
+  // 不确定就不停：超阈值未动 → 周期提醒催评估/追问，不确定一律当「未达成、继续」。
+  const COLLAB_TIMEOUT_MIN = Math.max(1, Number(process.env.PI_COLLAB_TIMEOUT_MIN || 120));
+  // id → { id, to, task, goal, rounds, status: pending|awaiting-eval|done|cancelled, lastEventAt, remindedAt }
+  const collabState = new Map();
+
+  function formatCollabMessage(raw) {
+    const t = String(raw || '').trim();
+    // 追问反馈：[COLLAB-FOLLOWUP:id:FROM:addr] 反馈
+    let m = /^\[COLLAB-FOLLOWUP:([^\]:]+):FROM:([^\]]+)\]\s*([\s\S]*)$/.exec(t);
+    if (m) {
+      const id = m[1], from = m[2], fb = (m[3] || '').trim() || '（空反馈）';
+      return {
+        kind: 'followup', id,
+        text: [
+          '【协作反馈】对方对协作任务有追问反馈（按反馈继续改进，然后再次回复）。',
+          '',
+          `任务 ID: ${id}`,
+          `发起方: ${from}`,
+          '反馈内容:',
+          fb,
+          '',
+          `改进后请回复：/feishu-sync reply ${id} ${from} <结果内容>`,
+        ].join('\n'),
+      };
+    }
+    // 任务：[COLLAB:id:FROM:addr] 正文；正文可含 [GOAL] 目标\n[TASK] 任务
+    m = /^\[COLLAB:([^\]:]+):FROM:([^\]]+)\]\s*([\s\S]*)$/.exec(t);
+    if (m) {
+      const id = m[1], from = m[2];
+      let body = (m[3] || '').trim();
+      let goal = '';
+      const gm = /^\[GOAL\]\s*([\s\S]*?)\s*\n\[TASK\]\s*([\s\S]*)$/.exec(body);
+      if (gm) { goal = gm[1].trim(); body = gm[2].trim(); }
+      if (!body) body = '（空任务）';
+      return {
+        kind: 'collab', id, goal,
+        text: [
+          '【协作任务】你收到了一个来自另一台 pi 的协作任务（系统自动投递，不是人手打的）。',
+          '',
+          `任务 ID: ${id}`,
+          `发起方: ${from}`,
+          goal ? `完成标准（目标）: ${goal}` : '完成标准（目标）: （未指定——把任务完成即可回复）',
+          '任务内容:',
+          body,
+          '',
+          '你需要做的:',
+          '1. 完成上述任务（直接用你自己的能力和工具，与平常任务无异）；',
+          goal ? '2. 回复前先对照「完成标准」自查：未达标就继续做，或在结果里如实说明差距；' : '2. 完成后必须把结果回传给发起方：',
+          `   /feishu-sync reply ${id} ${from} <结果内容>；`,
+          '3. 若无法完成，同样要回送原因，不要让发起方无限等。',
+        ].join('\n'),
+      };
+    }
+    // 结果回复：[REPLY:id] result —— 回复到达 ≠ 完成：给评估指令，不确定当未达成
+    m = /^\[REPLY:([^\]]+)\]\s*([\s\S]*)$/.exec(t);
+    if (m) {
+      const id = m[1];
+      const e = collabState.get(id);
+      const lines = [
+        '【协作结果】你发起的协作任务已由对方处理并回复。',
+        '',
+        `任务 ID: ${id}`,
+      ];
+      if (e) {
+        lines.push(`轮次: 已收到第 ${e.rounds} 轮回复`);
+        lines.push(`目标: ${e.goal || '（未指定）'}`);
+      }
+      lines.push(
+        '结果内容:',
+        (m[2] || '').trim() || '（空结果）',
+        '',
+        '请评估「完成标准（目标）」是否达成：',
+        `- 达成 → 关闭本次协作：/feishu-sync collab-done ${id}`,
+        `- 未达成或不确定 → 继续给对方发反馈：/feishu-sync collab-followup ${id} <反馈内容>`,
+        '- 不确定就当未达成，不要停（系统不会自动关闭，也不会替你标完成）。',
+      );
+      return { kind: 'reply', id, text: lines.join('\n') };
+    }
+    return { kind: 'text', text: raw };
+  }
+
+  function collabTrack(id, to, task, goal) {
+    collabState.set(id, { id, to, task: String(task || '').slice(0, 300), goal: String(goal || ''), rounds: 1, status: 'pending', lastEventAt: Date.now(), remindedAt: 0 });
+    if (collabState.size > 50) {   // 上限：淘汰最老已关闭条目
+      for (const [k, v] of collabState) { if (v.status === 'done' || v.status === 'cancelled') { collabState.delete(k); break; } }
+    }
+  }
+
+  // 回复到达 → awaiting-eval（≠ done：只有显式 collab-done 才关闭）
+  function collabMarkReplied(id) {
+    const e = collabState.get(id);
+    if (e && (e.status === 'pending' || e.status === 'awaiting-eval')) { e.status = 'awaiting-eval'; e.lastEventAt = Date.now(); e.remindedAt = 0; }
+  }
+
+  // 巡检（60s）：pending/awaiting-eval 超阈值未动 → 提醒催评估/追问（绝不自动关闭——目标未达成就不停）
+  function collabSweep() {
+    const now = Date.now();
+    for (const e of collabState.values()) {
+      if (e.status !== 'pending' && e.status !== 'awaiting-eval') continue;
+      const idleMin = Math.round((now - e.lastEventAt) / 60000);
+      if (idleMin < COLLAB_TIMEOUT_MIN) continue;
+      if (e.remindedAt === e.lastEventAt) continue;   // 这段状态已提醒过，不重复刷屏
+      e.remindedAt = e.lastEventAt;
+      const msg = e.status === 'awaiting-eval'
+        ? `[协作提醒] 任务 ${e.id} 第 ${e.rounds} 轮结果已收到 ${idleMin} 分钟，仍在等待评估。\n目标: ${e.goal || '（未指定）'}\n目标达成 → /feishu-sync collab-done ${e.id}；未达成或不确定 → /feishu-sync collab-followup ${e.id} <反馈>（不确定=当未达成，继续）。`
+        : `[协作提醒] 任务 ${e.id}（目标 ${e.to}）${idleMin} 分钟没有回复。\n目标: ${e.goal || '（未指定）'}\n可追问 /feishu-sync collab-followup ${e.id} <任务>，或放弃 /feishu-sync collab-cancel ${e.id}。`;
+      try { pi.sendUserMessage(msg, busy ? { deliverAs: 'steer' } : undefined); }
+      catch (err) { log(`协作提醒注入失败: ${err && err.message ? err.message : err}`); }
+    }
+  }
+  const collabTimer = setInterval(collabSweep, 60_000);
+  if (collabTimer && typeof collabTimer.unref === 'function') collabTimer.unref();
+
   //   HTTP /inject 与 pull 轮询共用（macOS 本地网络权限导致桥进程回连局域网失败 → 本机主动拉）
   //   返回 { status, body }，由调用方写回（HTTP 响应 或 日志）
   async function deliverIncoming(text, payload = {}) {
+    // ★ B-4 修复：飞书图片落盘 + 路径附进文本——pi sendUserMessage 无原生图片参数（docs 已确认），
+    //   落盘让多模态模型用 read 工具查看；旧代码还原了 image_b64 却无人消费（图片静默丢失）
+    if (payload.image_b64) {
+      try {
+        const imgDir = path.join(os.homedir(), '.pi', 'feishu-bridge', 'incoming');
+        fs.mkdirSync(imgDir, { recursive: true });
+        const ext = String(payload.image_mime || '').includes('png') ? 'png' : 'jpg';
+        const imgPath = path.join(imgDir, `img-${Date.now()}.${ext}`);
+        fs.writeFileSync(imgPath, Buffer.from(payload.image_b64, 'base64'));
+        text += `\n\n[飞书图片已存盘：${imgPath}（${payload.image_mime || 'image/jpeg'}）——如需查看图片内容，用 read 工具读取该文件]`;
+        log(`图片已存盘：${imgPath}（${String(payload.image_b64).length} b64 chars）`);
+      } catch (e) { logErr(`图片存盘失败：${e?.message || e}`); }
+    }
+    // ★ 2026-12-30 协作格式化器：[COLLAB:...]/[REPLY:...] 改写成明确指令再喂模型——
+    //   协议随消息走，目标侧模型不需要预先「知道」协议（以前是裸文本 ✗）
+    const fmt = formatCollabMessage(text);
+    if (fmt.kind === 'reply') collabMarkReplied(fmt.id);   // 回复到达 ≠ 完成：进 awaiting-eval 等目标评估
+    text = fmt.text;
     // ★ 手机发 `/命令`：prompt() 只派发**扩展命令**，/name /new /model 这些是 UI/RPC 层的 →
     //   注入路径根本到不了。→ /name 自己执行（实测 pi.setSessionName() 在 HTTP 回调里没问题）；
     //   扩展命令/技能交给 sendUserMessage(expandPromptTemplates)；其余如实拒绝，
@@ -653,7 +1040,17 @@ export default function (pi) {
       // ★ 自我重载：注入端点没有 command ctx，但扩展命令的 handler 有 →
       //   先回执、再派发 /reload-self（delay 是因为 reload 会关掉本端点的 server）
       if (cmd.name === 'reload' || cmd.name === 'reload-self') {
-        if (busy) return answer('pi 正在跑任务，结束后再 /reload');
+        // ★ 2026-12-30 结论3修复：双路径都挂起+结构化回参。busy → settled 自动派发，
+        //   回参 ok:true+deferred:true+reason:'busy'（不再藏中文文本里，桥透传给发送方可编程判断）；
+        //   idle → 照旧派发，但也挂起兜底（sendUserMessage 被吞时 settled 兜底；reload 成功后
+        //   实例被替换+命令 handler 清标志，防双重 reload）
+        pendingReload = true;
+        if (busy) {
+          const r = answer('pi 正在跑任务——reload 已挂起，结束后自动执行（无需重发）');
+          r.body.deferred = true;
+          r.body.reason = 'busy';
+          return r;
+        }
         const r = answer('正在重载扩展…（端点会断开 1-2 秒，之后 /health 应可用）');
         setTimeout(() => {
           try { pi.sendUserMessage('/reload-self', { expandPromptTemplates: true }); }
@@ -803,6 +1200,7 @@ export default function (pi) {
             mirrorWindowMin: MIRROR_MIN,
             lastInjectedAt: lastInjectedAt ? new Date(lastInjectedAt).toISOString() : null,
             pid: process.pid,
+            clientVersion: '20261230-A.8',   // ★ 滚动更新版本标记（A.8=Round B.2：注册签名自证 reg-v1+端点公钥绑定+发现去 token 广播）
             chatId: chatId ? chatId.slice(0, 12) + '…' : null,
           }),
         );
@@ -813,18 +1211,99 @@ export default function (pi) {
         req.on('end', async () => {
           let payload = {};
           try { payload = JSON.parse(body || '{}'); } catch { /* 忽略 */ }
-          const text = String(payload.text || '').slice(0, 20000);
-          const expect = process.env.PI_FEISHU_INJECT_TOKEN;
-          // ★ BUG-02 修复：注入端点必须验 token
-          //   旧逻辑：if (expect && ...) → 没设 token 环境变量时完全不验（审计指出安全风险）
-          //   新逻辑：必须显式设置 PI_FEISHU_INJECT_TOKEN，否则拒绝所有注入
-          if (!expect) {
-            res.writeHead(503, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ error: 'inject endpoint disabled: set PI_FEISHU_INJECT_TOKEN to enable' }));
-          }
-          if (String(payload.token || '') !== expect) {
+
+          // ★ Round B Step2（A.7，P0-1 杀）：远程投递必须带桥签名（桥私钥签密文）；
+          //   token 仅限回环（本地工具 B-5 路径保留）。带签名但验不过 → 拒绝，不回退 token（fail-closed）。
+          const _ra = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+          const _isLoopback = _ra === '127.0.0.1' || _ra === '::1';
+          const _sig = String(payload.sig || '');
+          let _sigOk = false;
+          if (_sig) {
+            const _trusted = loadTrustedBridgeKey();
+            const _ts = Number(payload.ts || 0);
+            const _win = Number(process.env.PI_SIG_TS_WINDOW_MS) || 24 * 3600 * 1000;
+            if (!_trusted) {
+              res.writeHead(401, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: 'bridge signature present but no trusted bridge key cached (TOFU) — check ~/.pi/feishu-bridge/bridge-key.pub' }));
+            }
+            if (!Number.isFinite(_ts) || _ts <= 0 || Math.abs(Date.now() - _ts) > _win) {
+              res.writeHead(401, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: 'bridge signature ts out of window' }));
+            }
+            if (injectSeen.has(_sig)) {
+              res.writeHead(401, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: 'bridge signature replay' }));
+            }
+            const _canon = `inject-v1\n${_ts}\n${String(payload.encrypted || '')}\n${String(payload.text || '')}`;
+            const _v = crypto.createVerify('RSA-SHA256');
+            _v.update(_canon, 'utf8');
+            if (!_v.verify(_trusted, _sig, 'base64')) {
+              res.writeHead(401, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: 'bad bridge signature (key mismatch or tampered)' }));
+            }
+            _sigOk = true;
+            const _now = Date.now();
+            injectSeen.set(_sig, _now + _win * 2);
+            if (injectSeen.size > 5000) {
+              for (const [k, e] of injectSeen) if (e < _now) injectSeen.delete(k);
+              if (injectSeen.size > 5000) injectSeen.clear();
+            }
+          } else if (!_isLoopback) {
             res.writeHead(401, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ error: 'bad inject token' }));
+            return res.end(JSON.stringify({ error: 'remote inject requires bridge signature (A.7+) — token accepted from loopback only' }));
+          }
+          
+          // ★ 2026-12-30 修复：混合加解密（对称 AES-GCM 消息体 + RSA 包 AES 密钥）
+          //   旧 bug1：判断 encrypted === true，但桥发的是 base64 字符串 → 永不解密
+          //   旧 bug2：RSA 直接解密整个消息 → 长消息超 190 字节限制报 0308010C
+          //   新格式：base64( encKey(256B) || iv(12B) || gcmTag(16B) || ciphertext )
+          if (typeof payload.encrypted === 'string' && payload.encrypted && SSH_KEY_PAIR) {
+            try {
+              const crypto = await import('node:crypto');
+              const blob = Buffer.from(payload.encrypted, 'base64');
+              if (blob.length < 256 + 12 + 16) throw new Error('encrypted blob too short');
+              const encKey = blob.subarray(0, 256);
+              const iv = blob.subarray(256, 268);
+              const tag = blob.subarray(268, 284);
+              const ct = blob.subarray(284);
+              const aesKey = crypto.privateDecrypt(
+                { key: SSH_KEY_PAIR.privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+                encKey
+              );
+              const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey, iv);
+              decipher.setAuthTag(tag);
+              const plain = Buffer.concat([decipher.update(ct), decipher.final()]);
+              payload = JSON.parse(plain.toString('utf8'));
+              // ★ 2026-12-30 审计修复 P1：密文内的图片还原为顶层字段（下游消费 image_b64）
+              if (payload.image && payload.image.b64) {
+                payload.image_b64 = payload.image.b64;
+                payload.image_mime = payload.image.mime;
+                delete payload.image;
+              }
+            } catch (e) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: 'decrypt failed: ' + e.message }));
+            }
+          }
+          
+          const text = String(payload.text || '').slice(0, 20000);
+          // ★ Round B Step2（A.7）：验签通过的投递跳过 token 检查（签名强于共享秘密）；
+          //   无签名 = 仅回环走 token（本地工具 B-5 路径保留），远程 token 投递已废（P0-1 杀）
+          if (!_sigOk) {
+            // ★ 2026-12-30 修复：支持 INJECT_TOKEN 回退（原来只检查环境变量，从未设置 → 一律 503）
+            const expect = process.env.PI_FEISHU_INJECT_TOKEN || INJECT_TOKEN;
+            // ★ BUG-02 修复：注入端点必须验 token
+            if (!expect) {
+              res.writeHead(503, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: 'inject endpoint disabled: set PI_FEISHU_INJECT_TOKEN to enable' }));
+            }
+            // ★ 2026-12-30 审计低-3：常量时间比较（防时序侧信道）
+            const _ta = Buffer.from(String(payload.token || ''));
+            const _tb = Buffer.from(String(expect));
+            if (_ta.length !== _tb.length || !crypto.timingSafeEqual(_ta, _tb)) {
+              res.writeHead(401, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ error: 'bad inject token' }));
+            }
           }
           if (!text) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -944,6 +1423,7 @@ export default function (pi) {
     // reload/退出时必须释放端口，否则下一次 reload 的新实例抢不到
     pi.on('session_shutdown', async () => {
       try { pullStop = true; } catch {}   // 停 pull 轮询（reload 后旧实例别再拉）
+      try { clearInterval(collabTimer); } catch {}   // ★ B-12 修复：旧实例的协作巡检定时器必须停，否则 N 次 reload = N 个定时器并行扫（刷屏+泄漏）
       try { if (portBeat) clearInterval(portBeat); portBeat = null; } catch {}   // ★ 不清会让 reload 后的旧实例继续每 30s 抢写端口文件
       try { unpublish(); unregisterFromBridge(); try { fs.unlinkSync(myPortFile); } catch {} server.closeAllConnections?.(); server.close(); log('注入端点已关闭（释放端口 + 注销登记）'); } catch {}
     });
@@ -959,6 +1439,7 @@ export default function (pi) {
       description: '重载扩展/资源（等价于终端里跑 /reload）；给注入端点用',
       handler: async (_args, ctx) => {
         log('收到 /reload-self → 重载扩展');
+        pendingReload = false; // 真正执行了 → 取消 settled 兜底，防双重 reload
         await ctx.reload();
       },
     });
@@ -1031,7 +1512,12 @@ export default function (pi) {
       description: '飞书同步：on | off | ping | mode all|feishu | chat <oc_...>（不带参数显示状态）',
       // 注意：官方字段名是 handler（不是 execute）
       handler: async (args, ctx) => {
-        const [sub, val] = String(args || '').trim().split(/\s+/);
+        const rawCmdArgs = String(args || '').trim();
+        const [sub, val] = rawCmdArgs.split(/\s+/);
+        // ★ 2026-12-30 修复：send/collab/reply 子分支必须剥掉子命令名再切参数。
+        //   原 bug：分支里 String(args).split() 的 args 含子命令名 → toWs="collab"/"send"、
+        //   collabId="reply" → 桥报 target workspace 'collab' not found ✗（三个分支从未跑通）
+        const rest = rawCmdArgs.slice(sub ? sub.length : 0).trim();
         // 顺手刷新会话名（`/name` 改过之后别名要跟着变 ✓）
         const nmNow = readSessionName(ctx);
         if (nmNow && nmNow !== sessionName) { sessionName = nmNow; reloadAlias(); registerToBridge(bound); }
@@ -1061,6 +1547,134 @@ export default function (pi) {
               out = `别名已设：${alias}（飞书里发 @${alias} 或直接发 ${aliasVal} 任务 免@对号入座 ✓）`;
               registerToBridge(bound);
               }
+            }
+          }
+          else if (sub === 'send') {
+            // ★ 2026-12-30 新增：pi-to-pi 消息发送
+            //   用法：/feishu-sync send <workspace> <message>
+            //   例：/feishu-sync send 小明 你好
+            const [toWs, ...msgParts] = rest.split(/\s+/);
+            if (!toWs || msgParts.length === 0) {
+              out = '用法：/feishu-sync send <workspace> <message>\n例：/feishu-sync send 小明 你好';
+            } else {
+              const msg = msgParts.join(' ');
+              try {
+                const result = await sendToPi(toWs, msg, chatId);
+                if (result.ok) {
+                  out = `✅ 消息已发送到 ${toWs}${result.reply ? '\n回复：' + result.reply : ''}`;
+                } else {
+                  out = `❌ 发送失败：${result.error}`;
+                }
+              } catch (e) {
+                out = `❌ 发送异常：${e.message}`;
+              }
+            }
+          }
+          else if (sub === 'collab') {
+            // ★ 2026-12-30 新增：pi 协作模式（v2：目标驱动结束）
+            //   用法：/feishu-sync collab <目标[:端口]> <任务> [goal:<完成标准>]
+            //   回复到达 ≠ 完成：对照 goal 评估，达成 collab-done / 未达成 collab-followup 继续
+            const [toWs, ...taskParts] = rest.split(/\s+/);
+            if (!toWs || taskParts.length === 0) {
+              out = '用法：/feishu-sync collab <目标[:端口]> <任务> [goal:<完成标准>]\n例：/feishu-sync collab temp:8903 分析日志 goal:列出全部异常点\n\n协作模式：pi A 发起，pi B 处理并回复；回复到达后对照目标评估——达成 → collab-done，未达成 → collab-followup 继续（不确定=不停）';
+            } else {
+              // ★ 目标后缀：任务文本以「 goal:<标准>」结尾（目标驱动结束标志）
+              const taskAll = taskParts.join(' ');
+              let task = taskAll;
+              let goal = '';
+              const gm = /\s+goal[:：]\s*([\s\S]+)$/.exec(taskAll);
+              if (gm) { goal = gm[1].trim(); task = taskAll.slice(0, gm.index).trim(); }
+              if (!task) {
+                out = '任务正文为空（goal: 前面的文字才是任务）\n用法：/feishu-sync collab <目标[:端口]> <任务> goal:<完成标准>';
+              } else try {
+                const collabId = `collab_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+                // ★ 嵌入自身端口（ws:port）：对方回复时精确制导，同名 workspace 不投错
+                const fromWs = bound ? `${WORKSPACE}:${bound}` : WORKSPACE;
+                // 目标随消息进正文（[GOAL]/[TASK] 分隔）→ 对方格式化器拆出「完成标准」
+                const body = goal ? `[GOAL] ${goal}\n[TASK]\n${task}` : task;
+                const collabMsg = `[COLLAB:${collabId}:FROM:${fromWs}] ${body}`;
+                const result = await sendToPi(toWs, collabMsg, chatId);
+                if (result.ok) {
+                  collabTrack(collabId, toWs, task, goal);   // ★ 登记（含目标）→ 只有关闭命令才结束
+                  out = `✅ 协作请求已发送到 ${toWs}\n任务 ID: ${collabId}${goal ? `\n目标: ${goal}` : '\n目标:（未指定）'}\n对方 pi 已收到明确的任务指令，完成后会自动回送结果。\n结果到达后对照目标评估：达成 → /feishu-sync collab-done ${collabId}；未达成 → /feishu-sync collab-followup ${collabId} <反馈>；不确定=当未达成，继续。`;
+                } else {
+                  out = `❌ 协作请求失败：${result.error}`;
+                }
+              } catch (e) {
+                out = `❌ 协作异常：${e.message}`;
+              }
+            }
+          }
+          else if (sub === 'reply') {
+            // ★ 2026-12-30 新增：回复协作请求
+            //   用法：/feishu-sync reply <collab_id> <from_workspace> <result>
+            //   pi B 处理完协作请求后，回送结果给 pi A
+            //   例：/feishu-sync reply collab_xxx AIgateway 分析完成，建议如下...
+            const [collabId, fromWs, ...resultParts] = rest.split(/\s+/);
+            if (!collabId || !fromWs || resultParts.length === 0) {
+              out = '用法：/feishu-sync reply <collab_id> <from_workspace> <result>\n例：/feishu-sync reply collab_xxx AIgateway 分析完成，建议如下...';
+            } else {
+              const result = resultParts.join(' ');
+              try {
+                // 发送回复给原始的发送方
+                const replyMsg = `[REPLY:${collabId}] ${result}`;
+                const sendResult = await sendToPi(fromWs, replyMsg, chatId);
+                if (sendResult.ok) {
+                  out = `✅ 回复已发送到 ${fromWs}\n任务 ID: ${collabId}`;
+                } else {
+                  out = `❌ 回复发送失败：${sendResult.error}`;
+                }
+              } catch (e) {
+                out = `❌ 回复异常：${e.message}`;
+              }
+            }
+          }
+          else if (sub === 'collab-followup') {
+            // ★ 目标驱动循环：同一任务 ID 追加反馈（对方收到后继续改进并再次回复）
+            const [cid, ...fbParts] = rest.split(/\s+/);
+            const fb = fbParts.join(' ');
+            if (!cid || !fb) out = '用法：/feishu-sync collab-followup <collab_id> <反馈内容>';
+            else {
+              const e = collabState.get(cid);
+              if (!e) out = `没有 ${cid} 的状态（/reload 后内存态丢失？重新用 collab 发起）`;
+              else if (e.status === 'done' || e.status === 'cancelled') out = `${cid} 已关闭（${e.status}），不能再追问`;
+              else {
+                const r = await sendToPi(e.to, `[COLLAB-FOLLOWUP:${cid}:FROM:${bound ? `${WORKSPACE}:${bound}` : WORKSPACE}] ${fb}`, chatId);
+                if (r.ok) {
+                  e.rounds += 1; e.status = 'pending'; e.lastEventAt = Date.now(); e.remindedAt = 0;
+                  out = `✅ 第 ${e.rounds} 轮反馈已发给 ${e.to}，等待对方回复…`;
+                } else out = `❌ 反馈发送失败：${r.error}`;
+              }
+            }
+          }
+          else if (sub === 'collab-done') {
+            // ★ 唯一正常关闭路径：显式声明目标已达成
+            const cid = rest.split(/\s+/)[0];
+            const e = cid && collabState.get(cid);
+            if (!e) out = cid ? `没有 ${cid} 的状态` : '用法：/feishu-sync collab-done <collab_id>';
+            else if (e.status === 'done') out = `${cid} 已关闭`;
+            else if (e.status === 'cancelled') out = `${cid} 已被取消，不能再标完成`;
+            else { e.status = 'done'; e.lastEventAt = Date.now(); out = `✅ 协作 ${cid} 按目标达成关闭（目标: ${e.goal || '未指定'}）`; }
+          }
+          else if (sub === 'collab-cancel') {
+            // ★ 唯一放弃路径：显式取消（之后不再提醒）
+            const cid = rest.split(/\s+/)[0];
+            const e = cid && collabState.get(cid);
+            if (!e) out = cid ? `没有 ${cid} 的状态` : '用法：/feishu-sync collab-cancel <collab_id>';
+            else if (e.status === 'done') out = `${cid} 已完成，不能取消`;
+            else { e.status = 'cancelled'; e.lastEventAt = Date.now(); out = `协作 ${cid} 已取消（不再提醒）`; }
+          }
+          else if (sub === 'collab-status') {
+            // ★ 2026-12-30 新增：查看协作任务状态
+            if (!collabState.size) out = '没有协作任务记录（内存态，/reload 后清空）';
+            else {
+              const lines = [`协作任务（目标驱动：只认 collab-done/cancel 关闭；${COLLAB_TIMEOUT_MIN} 分钟未动 → 提醒）：`];
+              for (const e of collabState.values()) {
+                const idleMin = Math.round((Date.now() - e.lastEventAt) / 60000);
+                const stMap = { pending: `⏳ 等回复 ${idleMin}min`, 'awaiting-eval': `🔍 待评估 R${e.rounds} ${idleMin}min`, done: '✅ 已完成', cancelled: '🚫 已取消' };
+                lines.push(`  ${stMap[e.status] || e.status}  ${e.id}${e.goal ? `  目标:${String(e.goal).slice(0, 24)}` : ''}  → ${e.to}`);
+              }
+              out = lines.join('\n');
             }
           }
           else if (sub === 'name') { sessionName = String(val || '').trim(); reloadAlias(); out = `会话名：${sessionName || '(空)'} → 别名 ${alias}`; }

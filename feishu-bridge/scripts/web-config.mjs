@@ -47,6 +47,12 @@ function getSession(req) {
 function cleanSessions() {
   const now = Date.now();
   for (const [t, s] of sessions) if (s.expires < now) sessions.delete(t);
+  // ★ 审计中低补充：loginAttempts 原无过期清理 → 长期运行 Map 无限增长；顺带清掉超出锁定时窗的条目
+  //   （语义变化：失败计数变成真·15分钟滑动窗口，比旧版“计数永不过期”更符合限速本意）
+  for (const [ip, a] of loginAttempts) {
+    const lastActive = Math.max(a.lockedUntil || 0, a.last || 0);
+    if (now - lastActive > LOGIN_LOCKOUT_MS) loginAttempts.delete(ip);
+  }
 }
 setInterval(cleanSessions, 3600 * 1000).unref();
 
@@ -182,7 +188,17 @@ async function loadUsers() {
   body.innerHTML = '';
   (r.users || []).forEach((u) => {
     const tr = document.createElement('tr');
-    tr.innerHTML = '<td>' + u.username + '</td><td>' + (u.appId || '-') + '</td><td class="mask">' + u.appSecretMasked + '</td><td><a onclick="delUser(\\'' + u.username + '\\')">删除</a></td>';
+    // ★ 审计 P1-1 修复：textContent/createElement 取代 innerHTML 拼接——username/appId/masked 均用户可控，
+    //   旧代码直接拼进 HTML → 存储型 XSS；删除按钮改 addEventListener 直接传值，兼消 delUser('...') 二次注入
+    const tdName = document.createElement('td'); tdName.textContent = u.username;
+    const tdAppId = document.createElement('td'); tdAppId.textContent = u.appId || '-';
+    const tdMask = document.createElement('td'); tdMask.className = 'mask'; tdMask.textContent = u.appSecretMasked;
+    const tdAct = document.createElement('td');
+    const del = document.createElement('a');
+    del.textContent = '删除';
+    del.addEventListener('click', () => delUser(u.username));
+    tdAct.appendChild(del);
+    tr.append(tdName, tdAppId, tdMask, tdAct);
     body.appendChild(tr);
   });
 }
@@ -231,11 +247,21 @@ export function createConfigHandler() {
 
   return async function handleConfig(req, res, url) {
     const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
-    const body = async () => { let s = ''; for await (const c of req) s += c; try { return JSON.parse(s || '{}'); } catch { return {}; } };
+    // ★ N-2 修复（RoundB前复核，M-2 补齐）：配置页自己的 body() 也要 4MB 上限——bridge-lan 的 BODY_MAX
+    //   只覆盖它自己文件里的路由；旧代码无上限累加 → 5MB body 整个读进内存再当错误凭据处理（DoS 面仍在）
+    const BODY_MAX = 4 * 1024 * 1024;
+    // ★ RST 竞态修复：超限不再提前 return（for-await 提前退出 → 销毁流 → 客户端还在写 → ECONNRESET，实测炸测试进程）；
+    //   改为「继续读完但不累积」（内存仍封顶 4MB），流结束后再回 413，干净收尾
+    const body = async () => { let s = ''; let n = 0; let tooBig = false; for await (const c of req) { n += c.length; if (tooBig) continue; if (n > BODY_MAX) { tooBig = true; continue; } s += c; } if (tooBig) { json(413, { ok: false, error: 'payload too large (>4MB)' }); return null; } try { return JSON.parse(s || '{}'); } catch { return {}; } };
 
     // GET / → 配置页 HTML
     if (url.pathname === '/' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      // ★ 审计 P1-1 修复：CSP——单文件页保留 inline script/style，但禁外部连接/图像信标/iframe/表单外发/base 注入；
+      //   即使有 XSS 漏网也外传不了数据（connect-src 仅同源），frame-ancestors 防点击劫持
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
+      });
       return res.end(HTML_PAGE);
     }
 
@@ -252,12 +278,14 @@ export function createConfigHandler() {
       }
       
       const b = await body();
+      if (!b) return; // ★ N-2：body 超限 → 413 已由 body() 写出
       const r = authenticate(b.username || 'default', b.password || '');
       
       if (!r.ok) {
         // 记录失败
-        const a = loginAttempts.get(ip) || { count: 0, lockedUntil: null };
+        const a = loginAttempts.get(ip) || { count: 0, lockedUntil: null, last: 0 };
         a.count++;
+        a.last = now; // ★ 审计中低补充：记最近失败时刻，供 cleanSessions 过期清理
         if (a.count >= LOGIN_MAX_ATTEMPTS) {
           a.lockedUntil = now + LOGIN_LOCKOUT_MS;
           a.count = 0; // 重置计数
@@ -291,6 +319,7 @@ export function createConfigHandler() {
     // POST /api/users → 增用户
     if (url.pathname === '/api/users' && req.method === 'POST') {
       const b = await body();
+      if (!b) return; // ★ N-2：body 超限 → 413 已由 body() 写出
       try {
         addUser(b.username, b.password, b.appId, b.appSecret, b);
         return json(200, { ok: true });
@@ -300,6 +329,7 @@ export function createConfigHandler() {
     // PUT /api/users → 改用户（安全修复：校验归属，只能改自己）
     if (url.pathname === '/api/users' && req.method === 'PUT') {
       const b = await body();
+      if (!b) return; // ★ N-2：body 超限 → 413 已由 body() 写出
       // P0-1 修复：校验只能改自己的用户，不能越权改他人
       if (b.username !== sess.username) {
         return json(403, { ok: false, error: '无权修改其他用户' });
@@ -313,6 +343,11 @@ export function createConfigHandler() {
     // DELETE /api/users → 删用户
     if (url.pathname === '/api/users' && req.method === 'DELETE') {
       const b = await body();
+      if (!b) return; // ★ N-2：body 超限 → 413 已由 body() 写出
+      // ★ N-1 修复（RoundB前复核）：DELETE 同样校验归属——旧代码无校验，任何登录用户可删任意用户（与 PUT 的 403 不对称，水平越权面）
+      if (b.username !== sess.username) {
+        return json(403, { ok: false, error: '无权删除其他用户' });
+      }
       try {
         deleteUser(b.username);
         return json(200, { ok: true });

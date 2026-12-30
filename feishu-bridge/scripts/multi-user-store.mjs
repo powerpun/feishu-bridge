@@ -26,10 +26,20 @@ function bootstrapPassword() {
   return process.env.PI_FEISHU_BOOTSTRAP_PASSWORD || generateRandomPassword();
 }
 function printBootstrap(pw) {
+  // ★ 审计 P1-2b 修复：密码不再进 stdout——systemd/launchd 下 console 输出会进 journal/日志被收集。
+  //   改写 600 权限文件、只打印路径；写盘失败才退回打印（纯本地终端场景）。
+  let pwFile = null;
+  try {
+    fs.mkdirSync(SECRETS_DIR, { recursive: true });
+    pwFile = path.join(SECRETS_DIR, 'initial-password');
+    fs.writeFileSync(pwFile, pw + '\n', { mode: 0o600 });
+    try { fs.chmodSync(pwFile, 0o600); } catch { /* 创建时已 600 */ }
+  } catch { pwFile = null; }
   console.log('');
   console.log('╔═══════════════════════════════════════════════════════════════╗');
   console.log('║  首次启动：已创建默认用户 default                              ║');
-  console.log(`║  密码: ${pw}  ║`);
+  if (pwFile) console.log(`║  密码已写入 ${pwFile}（600）`);
+  else console.log(`║  密码: ${pw}  ║`);
   console.log('║  请用此密码登录配置页，登录后请立即修改密码                    ║');
   console.log('╚═══════════════════════════════════════════════════════════════╝');
   console.log('');
@@ -38,7 +48,10 @@ function printBootstrap(pw) {
 import fs from 'node:fs';
 import path from 'node:path';
 
-const SECRETS_DIR = process.env.PI_FEISHU_SECRETS || path.join(path.dirname(new URL(import.meta.url).pathname), '..', '.secrets');
+const HERE = path.dirname(new URL(import.meta.url).pathname);
+// ★ 布局适配（RoundB前复核）：仓库布局（scripts/）→ .. 是技能根；平铺布局（脚本与资源同级）→ 脚本同级。
+//   旧代码恒 join '..' → 平铺部署时指向包外（与 B-1 双布局探测同类问题）
+const SECRETS_DIR = process.env.PI_FEISHU_SECRETS || (path.basename(HERE) === 'scripts' ? path.join(HERE, '..', '.secrets') : path.join(HERE, '.secrets'));
 const USERS_FILE = path.join(SECRETS_DIR, 'feishu-users.json');
 const MASTER_KEY_FILE = path.join(SECRETS_DIR, '.master-key');
 
@@ -113,7 +126,7 @@ export function decryptSecret(stored) {
 export function maskSecret(encrypted) {
   const plain = decryptSecret(encrypted);
   if (!plain) return '********';
-  // 显示前 4 后 4，中间脱敏（飞书 appId 形如 cli_aabe614bb0789bc3）
+  // 显示前 4 后 4，中间脱敏（appSecret 为高熵长串，仅露首尾便于人工识别；审计 P1-2d：注释不再放疑似真实 ID）
   if (plain.length <= 8) return plain[0] + '***' + plain[plain.length - 1];
   return plain.slice(0, 4) + '***' + plain.slice(-4);
 }
@@ -134,6 +147,9 @@ export function addUser(username, password, appId, appSecret, opts = {}) {
   const data = loadUsers();
   const key = String(username).trim().toLowerCase();
   if (!key) throw new Error('用户名不能为空');
+  // ★ 审计 P1-1 修复：用户名白名单——允许中文/字母/数字/_ . -（1–32），挡掉 HTML/JS 元字符（< > " ' & 等）。
+  //   渲染端（web-config）已同改 textContent 双保险；白名单在入库口再挡一道（防存储型 XSS 源头）。
+  if (!/^[\p{L}\p{N}_.\-]{1,32}$/u.test(key)) throw new Error('用户名仅限中文、字母、数字、_ . -，长度 1–32');
   if (data.users[key]) throw new Error(`用户 ${username} 已存在`);
   // P0-1 修复：只接受白名单字段，不展开整个 body
   const safeOpts = {};

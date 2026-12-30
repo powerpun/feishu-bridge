@@ -27,15 +27,14 @@ from the bridge first-start log into the environment of each client.
 - Report a vulnerability by opening an issue in this repository. For anything sensitive,
   ask the maintainer for a private channel first rather than posting details publicly.
 
-## 2026-12-30 A.8 client package
+## 2026-12-30 A.8 update
 
-The [`feishu-bridge-client/`](feishu-bridge-client/) update moves identity from a shared LAN Bearer token to signatures:
-bridge identity public key pinned via TOFU (first-use trust, mismatch refuses delivery), `reg-v1` signed
-registration with endpoint public-key binding, and `pi2p-v1` sender signatures for pi-to-pi messages.
-UDP discovery responses no longer broadcast a token; remote `/inject` requires a bridge signature.
-See the "安全边界与已知取舍" section in [feishu-bridge-client/README.md](feishu-bridge-client/README.md)
+The 2026-12-30 update (files replaced in place under [`feishu-bridge/`](feishu-bridge/)) moves identity
+toward signatures: bridge identity public key pinned via TOFU (first-use trust, mismatch refuses delivery),
+`reg-v1` signed registration with endpoint public-key binding, and `pi2p-v1` sender signatures for
+pi-to-pi messages. UDP discovery responses no longer broadcast a token; remote `/inject` requires a
+bridge signature. See the "安全边界与已知取舍" section in [feishu-bridge/README.md](feishu-bridge/README.md)
 for the current trust model and residual risks (TOFU first-contact MITM, duplicate-name endpoint ambiguity).
-The older [`feishu-bridge/`](feishu-bridge/) tree remains the previous Bearer-based release for archive.
 
 ## Verification
 

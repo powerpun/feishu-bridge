@@ -8,7 +8,7 @@
 
 ## 快速开始
 
-**踩坑第一步**：桥首次启动会在日志里打印一次 `PI_BRIDGE_TOKEN`；**所有客户端（含 pi 扩展）** 都要 `export PI_BRIDGE_TOKEN=<那串 token>`，否则 `/agents`、`/register` 一律 401。
+**认证**：桥首次启动仍会打印 `PI_BRIDGE_TOKEN`（本地无签名工具路径用）；2026-12-30 A.8 起 pi 扩展走 SSH 密钥签名 + `reg-v1` 自注册，无需手动配 token。详见接入手册第 8 节。
 
 ```bash
 git clone https://github.com/powerpun/feishu-bridge.git && cd feishu-bridge/feishu-bridge
@@ -73,18 +73,17 @@ bash feishu-bridge/tools/selftest.sh
 
 `MANIFEST.sha256` 自检只证明文件与清单一致。
 
-## 2026-12-30 客户端包：Pi-to-Pi 协作（A.8）
+## 2026-12-30 A.8 更新：Pi-to-Pi 协作
 
-新版客户端包在 [`feishu-bridge-client/`](feishu-bridge-client/)，首次加入两台 pi 互相派任务的**目标驱动闭环**：A 发任务带 `goal:`，B 处理并回传，A 对照目标评估，未达成 `collab-followup` 继续追问，`collab-done` / `collab-cancel` 才关闭；系统绝不自动关。两端只需连得上同一个桥，无需互相直连。
+已按原路径替换 `feishu-bridge/` 下的客户端与桥文件，首次加入两台 pi 互相派任务的**目标驱动闭环**：A 发任务带 `goal:`，B 处理并回传，A 对照目标评估，未达成 `collab-followup` 继续追问，`collab-done` / `collab-cancel` 才关闭；系统绝不自动关。两端只需连得上同一个桥，无需互相直连。
 
 ```bash
 /feishu-sync collab <目标[:端口]> <任务> goal:<完成标准>
 /feishu-sync collab-status
 ```
 
-- 协作玩法见 [COLLAB.md](feishu-bridge-client/COLLAB.md) / [USAGE.md](feishu-bridge-client/USAGE.md)，接入手册见 [feishu-bridge-client/README.md](feishu-bridge-client/README.md)。
-- A.8 签名信任模型：桥身份公钥 TOFU、`reg-v1` 注册签名自证、`pi2p-v1` 发件人签名，UDP 发现应答不再广播 token；详见新版 README 第 8 节。
-- 旧版 [`feishu-bridge/`](feishu-bridge/)（2026-12-29 发行包）完整保留作归档；它是扁平分发包之前的目录结构。
+- 协作玩法见 [COLLAB.md](feishu-bridge/COLLAB.md) / [USAGE.md](feishu-bridge/USAGE.md)，接入手册见 [feishu-bridge/README.md](feishu-bridge/README.md)。
+- A.8 签名信任模型：桥身份公钥 TOFU、`reg-v1` 注册签名自证、`pi2p-v1` 发件人签名，UDP 发现应答不再广播 token；详见接入手册「安全边界与已知取舍」。
 
 ## 文档
 
@@ -92,6 +91,7 @@ bash feishu-bridge/tools/selftest.sh
 |---|---|
 | [feishu-bridge/README.md](feishu-bridge/README.md) | Client 接入操作手册 |
 | [feishu-bridge/SKILL.md](feishu-bridge/SKILL.md) | 用法速查 |
+| [feishu-bridge/COLLAB.md](feishu-bridge/COLLAB.md) / [USAGE.md](feishu-bridge/USAGE.md) | Pi-to-Pi 协作与完整玩法 |
 | [SECURITY.md](SECURITY.md) | 信任模型、密钥处理、已知限制、报漏洞渠道 |
 | [RELEASE_NOTES.md](RELEASE_NOTES.md) / [CHANGELOG.md](CHANGELOG.md) | 发行说明 / 变更记录 |
 

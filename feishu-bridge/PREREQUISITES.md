@@ -63,17 +63,16 @@ python3 --version
 
 ### 2.2 配置应用权限
 
-`node scripts/feishu-bridge.mjs --login` 扫码时已预填机器人能力、权限与事件；若手动建应用，在飞书开放平台的应用配置页面确认：
+在飞书开放平台的应用配置页面：
 
 1. **权限管理** → 添加以下权限：
    - `im:message`（获取与发送单聊、群组消息）
-   - `im:message:send_as_bot`（以机器人身份发消息）
+   - `im:resource`（获取与上传图片、文件等资源）
+   - `contact:user.base:readonly`（获取用户基本信息）
 
-2. **事件与回调** → 订阅方式选「**使用长连接接收事件**」，添加事件 `im.message.receive_v1`（接收消息）。桥走长连接，**不需要公网回调地址**。
+2. **事件订阅** → 配置事件回调地址（桥会自动处理）
 
 3. **机器人** → 启用机器人能力
-
-4. **创建版本并发布**：权限、事件或订阅方式改过之后必须发布版本才生效。
 
 ### 2.3 使用 --login 命令
 
@@ -87,9 +86,7 @@ node scripts/feishu-bridge.mjs --login
 这会：
 1. 生成一个二维码
 2. 用飞书扫码授权
-3. 自动创建应用并保存 appId/appSecret 到 `.secrets/feishu.json`
-
-> `--login` 代设不了「使用长连接接收事件」和「创建版本并发布」，这两步需在开发者后台手工完成；详见根 README 的「飞书应用与 appSecret」。
+3. 自动创建应用并保存凭据到 `.secrets/feishu.json`
 
 ### 2.4 手动配置（可选）
 

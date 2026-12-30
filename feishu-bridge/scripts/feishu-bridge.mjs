@@ -20,12 +20,13 @@
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { DISCOVERY_PORT, HTTP_PORT, matchSession, probeBridge, startDiscoveryResponder, startHttp } from './bridge-lan.mjs';
+import { DISCOVERY_PORT, HTTP_PORT, matchSession, probeBridge, startDiscoveryResponder, startHttp, hybridEncrypt, signCanonical, injectCanonical } from './bridge-lan.mjs';
 import { createConfigHandler } from './web-config.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn, execFile, spawnSync } from 'node:child_process';
+import { spawn, execFile, spawnSync, execFileSync } from 'node:child_process';
+import dns from 'node:dns';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HERE = path.resolve(__dirname, '..');            // feishu-bridge/
@@ -54,6 +55,35 @@ const QUEUE_MAX = 3;
 
 // 本地时间（原来用 toISOString = UTC，和 supervisor 的 date +%T 不一致 ✗）
 const log = (...a) => console.error(new Date().toLocaleTimeString('en-GB', { hour12: false }), ...a);
+
+// ★ Round B Step2（P0-1，用户拍板 2026-12-30「两步都做」）：桥身份密钥对——client TOFU 缓存公钥并验投递签名，
+//   替代 INJECT_TOKEN 明文过网。落盘 .secrets（不入库），指纹打日志供用户 TOFU 核对。
+function loadOrCreateBridgeKey() {
+  const privFile = path.join(SECRETS, 'bridge-key');
+  const pubFile = path.join(SECRETS, 'bridge-key.pub');
+  try {
+    const publicKeyPem = fs.readFileSync(pubFile, 'utf8');
+    const privateKey = crypto.createPrivateKey(fs.readFileSync(privFile, 'utf8'));
+    const pub = crypto.createPublicKey(publicKeyPem);
+    if (pub.asymmetricKeyType === 'rsa' && (pub.asymmetricKeyDetails?.modulusLength || 0) === 2048) {
+      return { privateKey, publicKeyPem };
+    }
+    log('⚠️ bridge-key 非 2048 位 RSA——重新生成（全部 client 需重新 TOFU：删 ~/.pi/feishu-bridge/bridge-key.pub）');
+  } catch { /* 不存在或损坏 → 生成 */ }
+  fs.mkdirSync(SECRETS, { recursive: true });
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  fs.writeFileSync(privFile, privateKey, { mode: 0o600 });
+  fs.writeFileSync(pubFile, publicKey, { mode: 0o644 });
+  try { fs.chmodSync(privFile, 0o600); } catch {}
+  log('已生成新桥身份密钥对 .secrets/bridge-key{,.pub}');
+  return { privateKey: crypto.createPrivateKey(privateKey), publicKeyPem: publicKey };
+}
+const BRIDGE_KEY = loadOrCreateBridgeKey();
+log(`桥身份公钥指纹 SHA256:${crypto.createHash('sha256').update(BRIDGE_KEY.publicKeyPem).digest('hex')}（供 client TOFU 核对）`);
 
 // pi 可执行文件：优先 $PI_BIN → PATH → ~/.pi/agent/bin/pi（launchd/ssh 环境下 PATH 常常没有它）
 const PI_BIN = process.env.PI_BIN
@@ -128,7 +158,9 @@ function loadConfig() {
 }
 function saveConfig(cfg) {
   fs.mkdirSync(SECRETS, { recursive: true });
-  fs.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2) + '\n');
+  // ★ 审计 P1-2a 修复：feishu.json 含 appSecret → 必须 600。writeFileSync 的 mode 只对新创建生效，已存在文件补 chmod
+  fs.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+  try { fs.chmodSync(CONFIG, 0o600); } catch { /* best effort */ }
 }
 
 
@@ -243,6 +275,33 @@ function pickTarget(raw, extraSessions = []) {
   const sessions = [...liveSessions(), ...extraSessions];
   const m = /^@([^\s]+)[\s:：]+([\s\S]+)$/.exec(String(raw || '').trim());
   if (m) {
+    // ★ 2026-12-30 修复（用户实测：发给关羽→投到硬盘整理）：重名歧义检测（用户规则「必须指定」）。
+    //   旧代码 matchSession 全层 find 首中 → @temp 两个 temp 静默投第一个 ✗
+    //   规格层（workspace/别名/短名/端口）多命中 → ambiguous 列候选；单命中直接用；零命中才退 fuzzy
+    const word = String(m[1]).toLowerCase();
+    const portM = word.match(/^([a-z0-9_\-]+)[.:](\d+)$/);
+    const exactHits = [];
+    const seenExact = new Set();
+    for (const s of sessions) {
+      const dedupKey = String(s.workspace || '') + ':' + String(s.port || '');
+      if (seenExact.has(dedupKey)) continue;
+      seenExact.add(dedupKey);
+      const a = String(s.alias || '').toLowerCase();
+      const short = a.includes('.') ? a.slice(a.indexOf('.') + 1) : a;
+      const w = String(s.workspace || '').toLowerCase();
+      const portNumM = String(s.injectUrl || '').match(/:(\d+)(?=\/|$)/);
+      // ★ B-9 修复：端口子串匹配误命中（:890 匹中 :8900；workspace 子串 temp→template）→ 改精确匹配
+      const hit = portM
+        ? ((w === portM[1] || a === portM[1] || (short && short === portM[1])) && !!portNumM && portNumM[1] === portM[2])
+        : (w === word || a === word || (short && short === word));
+      if (hit) exactHits.push(s);
+    }
+    if (exactHits.length > 1) {
+      return { text: m[2].trim(), session: null, missed: null, sessions, addressed: true, ambiguous: exactHits, ambiguousWord: m[1] };
+    }
+    if (exactHits.length === 1) {
+      return { text: m[2].trim(), session: exactHits[0], missed: null, sessions, addressed: true };
+    }
     // 顺序：别名精确 > 去掉 workspace 前缀 > workspace+名字 > 工作区包含 > cwd 包含
     // （改名支持 `@skills.pdf` 和 `@pdf` 两种写法 —— 同目录多会话切片时必须能精确点名 ✓）
     const hit = matchSession(sessions, m[1]);
@@ -271,11 +330,49 @@ function pickTarget(raw, extraSessions = []) {
       if (multiPrefix(fw, w)) return w.length;
       return 0;
     };
-    let aliasHit = null, hitLen = 0;
-    for (const s of sessions) { const l = prefixLen(s); if (l) { aliasHit = s; hitLen = l; break; } }
-    if (aliasHit) {
+    // ★ 2026-12-30 修复：前缀命中也要查重名——多命中(去重后)→ambiguous 列候选，不静默投第一个
+    const prefHits = [];
+    for (const s of sessions) { const l = prefixLen(s); if (l) prefHits.push({ s, l }); }
+    const uniqPref = [];
+    const seenPref = new Set();
+    for (const h of prefHits) {
+      const k = String(h.s.workspace || '') + ':' + String(h.s.port || '');
+      if (!seenPref.has(k)) { seenPref.add(k); uniqPref.push(h); }
+    }
+    if (uniqPref.length === 1) {
+      const { s: aliasHit, l: hitLen } = uniqPref[0];
       const rest = t.slice(hitLen).replace(/^[\s:：，、,;；。]+/, '');
       return { text: rest, session: aliasHit, missed: null, sessions, addressed: true, noAt: true };
+    }
+    if (uniqPref.length > 1) {
+      return { text: t, session: null, missed: null, sessions, addressed: true, ambiguous: uniqPref.map((h) => h.s), ambiguousWord: firstWord };
+    }
+  }
+  // ★ 2026-12-30 /name 寻址修复：用户打 /temp 想找 temp，但首字符 / 导致跳过一切匹配
+  //   → 静默落 sessions[0]（恰好是 dtsX）✗。现在：/word 做精确匹配（workspace/全别名/别名短名），
+  //   单命中照 @word 路由；多命中打 ambiguous 标记（handler 列候选要精确指定）；已知命令不受影响。
+  const sm = /^\/([^\s]+)(?:[\s:：]+([\s\S]*))?$/.exec(t);
+  if (sm) {
+    const word = sm[1].toLowerCase();
+    const KNOWN = new Set(['ping', 'who', 'sessions', 'aliases', 'setalias', 'status', 'help', 'feishu-sync', 'switch', 'resume']);
+    if (!KNOWN.has(word)) {
+      const hits = sessions.filter((s) => {
+        const w = String(s.workspace || '').toLowerCase();
+        const a = String(s.alias || '').toLowerCase();
+        const short = a.includes('.') ? a.slice(a.indexOf('.') + 1) : a;
+        return w === word || a === word || (short && short === word);
+      });
+      if (hits.length === 1) {
+        return { text: (sm[2] || '').trim(), session: hits[0], missed: null, sessions, addressed: true, slashAddr: true };
+      }
+      if (hits.length > 1) {
+        return { text: (sm[2] || '').trim(), session: null, missed: null, sessions, addressed: true, ambiguous: hits, ambiguousWord: sm[1] };
+      }
+      // ★ /temp:8900 端口写法：matchSession 已支持端口精确定位
+      if (/^[^:]+:\d+$/.test(word)) {
+        const hit = matchSession(sessions, sm[1]);
+        if (hit) return { text: (sm[2] || '').trim(), session: hit, missed: null, sessions, addressed: true, slashAddr: true };
+      }
     }
   }
   // 斜杠命令（/name、/feishu-sync …）默认投给心跳最新的会话 —— 否则忘了带 @ 会被
@@ -293,6 +390,7 @@ function lanAgentsToSessions(lanAgents) {
       alias: v.alias || '',
       cwd: '',           // 跨机看不到 cwd，留空
       port: v.injectUrl ? String(v.injectUrl).match(/:(\d+)/)?.[1] : '',
+      ipPort,            // ★ 2026-12-30：身份锚——投递必须按它精确定位，禁止裸名重查（重名投错根因）
       injectUrl: v.injectUrl,
       beat: v.at || 0,
       lan: true,         // 标记跨机
@@ -370,6 +468,12 @@ function runPi(text) {
  *  端点不在（没装扩展/没重启）则返回 {ok:false}，调用方退回「另起 pi 进程」。
  *  返回结构带 reply：端点自己处理掉的命令（/name 等）直接把回执文本带回来 → 手机可见 ✓ */
 async function injectToSession(text, chatId, preferredPort = null) {
+  // ★ B-5 修复：本机注入改用 client 自动生成的 INJECT_TOKEN（同机同源 ~/.pi/feishu-bridge/inject-token）。
+  //   旧代码只读 PI_FEISHU_INJECT_TOKEN 环境变量（从未设置）→ 恒空 token → client 恒 401。
+  let localInjectToken = process.env.PI_FEISHU_INJECT_TOKEN || '';
+  if (!localInjectToken) {
+    try { localInjectToken = fs.readFileSync(path.join(os.homedir(), '.pi', 'feishu-bridge', 'inject-token'), 'utf8').trim(); } catch {}
+  }
   // 端口来源：按工作区路由选中的端口 → $PI_FEISHU_INJECT_PORT → .pi/feishu-sync.port → 扫 8899..8904
   const candidates = [];
   if (preferredPort) candidates.push(String(preferredPort));
@@ -389,7 +493,7 @@ async function injectToSession(text, chatId, preferredPort = null) {
       const r = await fetch(`http://127.0.0.1:${port}/inject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, chat_id: chatId, token: process.env.PI_FEISHU_INJECT_TOKEN || '' }),
+        body: JSON.stringify({ text, chat_id: chatId, token: localInjectToken }),
         signal: AbortSignal.timeout(5000),
       });
       const body = await r.json().catch(() => ({}));
@@ -410,18 +514,44 @@ function ipPortOf(injectUrl) {
 }
 
 /** 投递到另一台机器的注入端点（同 injectToSession 的返回结构，好把命令回执带回手机） */
-async function lanInject(url, token, text, chatId, timeoutMs = 6000, image = null) {
+async function lanInject(url, token, text, chatId, timeoutMs = 6000, image = null, sshPublicKey = null) {
   try {
-    const payload = { text, chat_id: chatId, token: token || '' };
-    // ★ 2026-12-28 图片透传：配对成功的图片 base64 随消息一起发给 pi
-    if (image && image.b64) { payload.image_b64 = image.b64; payload.image_mime = image.mimeType || 'image/jpeg'; }
-    const r = await fetch(url, {
+    // ★ 2026-12-30 审计修复 P1：混合加密（共用 hybridEncrypt）+ 图片也进密文
+    //   旧 bug1：RSA 直加密整个 payload → 超 190 字节必炸 0308010C
+    //   旧 bug2：image_b64 放在密文外 → 图片内容局域网明文可见
+    // ★ 2026-12-30 审计 H-5：删除 plainPayload 明文兜底（旧代码无公钥时把 inject token 明文上网）——改 fail-closed
+    let payload;
+    let encrypted = false;
+    if (sshPublicKey) {
+      const payloadObj = { text, chat_id: chatId, token: token || '' };
+      // ★ 2026-12-28 图片透传：图片也加密（客户端解密后还原为 image_b64/image_mime）
+      if (image && image.b64) payloadObj.image = { b64: image.b64, mime: image.mimeType || 'image/jpeg' };
+      const enc = hybridEncrypt(sshPublicKey, JSON.stringify(payloadObj));
+      payload = { encrypted: enc, chat_id: chatId };
+      // ★ Round B Step2：投递带桥签名（A.7+ client 验签后才执行；老 client 忽略 ts/sig 继续用密文内 token）
+      const dts = Date.now();
+      payload.ts = dts;
+      payload.sig = signCanonical(BRIDGE_KEY.privateKey, injectCanonical(dts, enc));
+      encrypted = true;
+    } else {
+      // ★ 2026-12-30 审计 H-5 收紧：无公钥 = 拒绝 push（旧代码明文+inject token → 局域网可嗅探）。
+      //   返回失败 → 调用方入 pull 队列（client 主动拉取，队列不携带 token），消息不丢。
+      log(`⚠️ 目标无 RSA 公钥，拒绝明文 push（应升级客户端）：${url}`);
+      return { ok: false, error: 'target has no RSA public key — plaintext push refused (client upgrade needed)' };
+    }
+    const post = (p) => fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(p),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    const body = await r.json().catch(() => ({}));
+    let r = await post(payload);
+    let body = await r.json().catch(() => ({}));
+    // ★ 2026-12-30 安全收紧（用户质疑「回退明文那加密干嘛」）：
+    //   decrypt-failed 明文重发 = 主动降级攻击面（篡改密文即可逼桥发明文）→ 删除，fail-closed。
+    if (encrypted && (!r.ok || !body.ok) && String(body.error || '').includes('decrypt failed')) {
+      log(`⚠️ 目标解密失败（客户端过旧？需升级），拒绝明文降级：${url}`);
+    }
     if (!r.ok || !body.ok) return { ok: false, status: r.status, error: body.error };
     return { ok: true, reply: body.reply || '', handled: !!body.handled, queued: !!body.queued };
   } catch (e) {
@@ -553,7 +683,7 @@ async function doRun(Lark) {
   // ★ BUG-06/08/09 修复：消息队列加 ACK 机制 + 容量限制 + 磁盘快照
   //   结构：Map<workspace, Array<{id, text, chatId, createdAt, leasedAt, ackedAt}>>
   const lanInbox = new Map();
-  const QUEUE_MAX = 100;           // 每 workspace 最多 100 条
+  const INBOX_MAX = 100;           // ★ B-15 修复：原名 QUEUE_MAX——与顶层 QUEUE_MAX(=3,投递队列)同名遮蔽，语义混乱
   const MESSAGE_TTL_MS = 3600000;  // 消息 TTL 1 小时
   const LEASE_TIMEOUT_MS = 30000;  // 租约超时 30 秒（未 ACK 则重入队）
   const SNAPSHOT_INTERVAL_MS = 30000; // 快照间隔 30 秒
@@ -606,7 +736,7 @@ async function doRun(Lark) {
       try {
         const snapshot = {};
         for (const [ws, q] of lanInbox.entries()) {
-          snapshot[ws] = q.filter(i => !i.ackedAt); // 只保存未 ACK 的
+          snapshot[ws] = q.filter(i => !i.ackedAt).map(({ image, ...rest }) => rest); // 只保存未 ACK 的；★ B-4：图片不进快照（b64 巨大+图片落盘=隐私/体积问题）
         }
         fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot, null, 2));
         log(`快照已保存: ${SNAPSHOT_FILE} (${Object.keys(snapshot).length} workspaces)`);
@@ -641,6 +771,13 @@ async function doRun(Lark) {
   // ★ 大小写不敏感查找（2026-12-25）：Map.get 严格大小写敏感，@AIGateway 找不到 key AIgateway → 退信 ✗
   //   用户实测大小写敏感 + 不是完全匹配就退信 → 根因是投递时 Map.get 敏感。改成折叠大小写查找。
   // ★ 2026-12-28 key 改 ip:port：查找兼容 ip:port（精确）和纯 workspace 名（路由用，命中第一个）
+  // ★ B-6 修复：裸名查找必须先判唯一——多命中 → 返回候选列表，绝不猜（与 409/歧义寻址同哲学）。
+  //   lanAgentsGet 的裸名分支命中第一个 → 同名两 agent 会投错（关羽→硬盘整理事故的同款根因）。
+  const lanMatchesByName = (name) => {
+    const lc = String(name || '').toLowerCase();
+    return [...lanAgents.values()].filter((v) => String(v.workspace || '').toLowerCase() === lc);
+  };
+
   const lanAgentsGet = (key) => {
     const k = String(key || '');
     if (lanAgents.has(k)) return lanAgents.get(k);          // 精确 ip:port
@@ -651,13 +788,26 @@ async function doRun(Lark) {
     for (const [wk, v] of lanAgents) { if (String(v.workspace || '').toLowerCase() === lc) return v; }
     return undefined;
   };
+  // ★ 2026-12-30 修复（用户实测：发给关羽→投到硬盘整理）：投递身份必须来自路由命中的 agent 精确定位。
+  //   旧代码 lanAgentsGet(tgt.workspace) 裸名重查 → 重名命中 map 第一个 → 消息投错机器 ✗
+  const resolveLanAgent = (s) => {
+    if (!s) return null;
+    if (s.ipPort && lanAgents.has(s.ipPort)) return lanAgents.get(s.ipPort);
+    const m = /\/\/([^:/]+):(\d+)/.exec(String(s.injectUrl || ''));
+    if (m) { const k = m[1] + ':' + m[2]; if (lanAgents.has(k)) return lanAgents.get(k); }
+    // 本机会话（非 lan）：裸名查找只允许唯一命中，多命中=歧义不猜（回退本地注入）
+    const lc = String(s.workspace || '').toLowerCase();
+    if (!lc) return null;
+    const matches = [...lanAgents.values()].filter((v) => String(v.workspace || '').toLowerCase() === lc);
+    return matches.length === 1 ? matches[0] : null;
+  };
   const forceStart = process.argv.includes('--force');
   const existingBridge = await probeBridge();
   if (existingBridge && !forceStart) {
     log('局域网已有桥：' + existingBridge.name + ' :' + existingBridge.port + '（agents=' + (existingBridge.agents ?? '?') + '）→ 本机不再起');
     process.exit(0);
   }
-  const disco = startDiscoveryResponder({ name: os.hostname(), port: HTTP_PORT, agents: () => lanAgents.size });
+  const disco = startDiscoveryResponder({ name: os.hostname(), port: HTTP_PORT, agents: () => lanAgents.size, bridgeKeyPub: BRIDGE_KEY.publicKeyPem });
   // 让 /health 带上 UDP 发现状态（别机探不到时，能立刻分清"没起"还是"被防火墙挡"）
   globalThis.__piDiscoveryState = () => (typeof disco.state === 'function' ? disco.state() : null);
   // ★ BUG-C（2026-12-05 实测）：死登记不清 —— 对方进程没了就不会再心跳，但旧记录一直挂着。
@@ -716,6 +866,22 @@ async function doRun(Lark) {
         bridgeAuthTokens = new Map(Object.entries(raw)); // workspace 模式
       }
       log(`桥鉴权已启用 (${bridgeAuthTokens instanceof Map ? `${bridgeAuthTokens.size} tokens` : 'shared token'})`);
+      if (bridgeAuthTokens instanceof Map && bridgeAuthTokens.size > 0) {
+        const firstToken = [...bridgeAuthTokens.keys()][0];
+        // ★ 2026-12-30 审计 M-5：token 默认不再打印 stdout（终端/日志/截屏泄露面）→ 写入 600 权限文件
+        //   需要终端显示：PI_BRIDGE_SHOW_TOKEN=1 或 --show-token。
+        //   UDP 发现带 token 是过渡设计（审计 H-1），Round B 将从应答移除改签名绑定。
+        try {
+          const tokFile = path.join(SECRETS, 'bridge-token.txt');
+          fs.writeFileSync(tokFile, firstToken + '\n', { mode: 0o600 });
+          log(`桥鉴权 token 已写入 ${tokFile}（权限 600；终端显示需 PI_BRIDGE_SHOW_TOKEN=1）`);
+        } catch (e) { log(`⚠️ token 文件写入失败: ${e.message}`); }
+        if (process.env.PI_BRIDGE_SHOW_TOKEN === '1' || process.argv.includes('--show-token')) {
+          console.log(`[bridge] 鉴权 token（可访问所有 workspace）: ${firstToken}`);
+        }
+        // ★ Round B.2 (H-1): 不再 disco.setToken——发现应答不广播 token（局域网明文 token=冒充面）；
+        //   legacy Bearer 仍可用（operator 从 bridge-token.txt 读取），但不再主动推给局域网。
+      }
     } else {
       // P0-3 修复：首次启动自动生成随机 token
       // 回归 2 修复：token→workspace 方向（key=token, value=workspace）
@@ -724,10 +890,19 @@ async function doRun(Lark) {
       const tokenData = { [randomToken]: '*' };  // token → workspace
       fs.writeFileSync(tokensFile, JSON.stringify(tokenData, null, 2) + '\n', { mode: 0o600 });
       bridgeAuthTokens = new Map(Object.entries(tokenData));
+      // ★ R-3 修复（M-5 补全）：首次启动也不打印 token 到 stdout → 同样写 600 文件；显示需 PI_BRIDGE_SHOW_TOKEN=1
+      try {
+        fs.writeFileSync(path.join(SECRETS, 'bridge-token.txt'), randomToken + '\n', { mode: 0o600 });
+      } catch (e) { log(`⚠️ token 文件写入失败: ${e.message}`); }
       console.log('');
       console.log('╔═══════════════════════════════════════════════════════════════╗');
       console.log('║  首次启动：已生成随机桥鉴权 token                              ║');
-      console.log(`║  Token: ${randomToken}  ║`);
+      if (process.env.PI_BRIDGE_SHOW_TOKEN === '1' || process.argv.includes('--show-token')) {
+        console.log(`║  Token: ${randomToken}  ║`);
+      } else {
+        console.log('║  Token 已写入 .secrets/bridge-token.txt（权限 600）          ║');
+        console.log('║  终端显示：PI_BRIDGE_SHOW_TOKEN=1 或 --show-token           ║');
+      }
       console.log('║  已保存到 .secrets/bridge-tokens.json (权限 600)              ║');
       console.log('║  客户端需设置: PI_BRIDGE_TOKEN=<上述token>                    ║');
       console.log('║  该 token 可访问所有 workspace；如需按 workspace 隔离，        ║');
@@ -744,7 +919,17 @@ async function doRun(Lark) {
 
   startHttp({
     authTokens: bridgeAuthTokens,
+    // ★ 2026-12-30 审计修复 P0：注入 lanAgents（/pi-to-pi 路由需要）
+    //   旧代码 bridge-lan.mjs 引用未定义的 lanAgents → ReferenceError → 请求挂死
+    lanAgents,
+    // ★ Round B Step1/2：桥身份密钥（/pi-to-pi 投递签名 + 验签；register/发现应答公布公钥）
+    bridgeKey: BRIDGE_KEY,
     handlers: {
+      // ★ Round B.2 (H-2): ipPort → 端点绑定公钥（注册签名门用绑定公钥验签，防注入劫持）
+      lookupEntryKey: (ipPort) => {
+        const e = lanAgents.get(ipPort);
+        return e && e.sshPublicKey ? e.sshPublicKey : null;
+      },
       // ★ 2026-12-28 多用户配置页（web-config）：GET / 返回 HTML，/api/* 走 JSON
       onConfig: createConfigHandler(),
       stats: () => ({
@@ -766,7 +951,7 @@ async function doRun(Lark) {
           ageSec: Math.round((Date.now() - (s.beat || 0)) / 1000),
         })),
       onWho: () => fmtAll([...lanAgents.entries()]),   // GET /who：不用手机也能看回执内容（排障用）
-      onRegister: (b) => {
+      onRegister: async (b) => {
         // caps：客户端能力位（例 ["webai","cdp","pdf"]）→ 派活时看得见"哪台能开浏览器"✓
         // ★ alias 必须存（P1-0a）：client 注册时传了 alias，之前被丢弃 → 跨机 @别名 路由坏 ✗
         const ws = String(b.workspace);
@@ -775,15 +960,45 @@ async function doRun(Lark) {
         //   显示名还是 workspace 名（人类用）；机器路由用 ip:port
         const injectUrl = String(b.injectUrl);
         
-        // P1-2 修复：校验 injectUrl（防 SSRF）
-        // 注意：放行 127.0.0.1（本机模式），拒绝 169.254.*（链路本地）和元数据地址
+        // ★ 2026-12-30 审计 H-4/M-7 收紧：字符串黑名单 → 解析为 IP 后校验私网段
+        //   旧代码只查 169.254.*/metadata 字符串、不解析 DNS → 公网 VPS/内网其他主机/DNS rebinding 全放行 ✗
+        //   现在：hostname 必须解析为私网（10/8、172.16/12、192.168/16）或回环；解析不了 → 拒绝
+        //   残余：fetch 仍用原 hostname（rebinding 到私网的理论窗口），Round B 改「按已解析 IP fetch」
+        const isPrivateIp = (ip) =>
+          ip === '127.0.0.1' || ip === '::1' || ip === 'localhost' ||   // ★ R-1 修复：localhost 跳过 DNS → 直接按回环放行
+          /^10\./.test(ip) || /^192\.168\./.test(ip) || /^172\.(1[6-9]|2[0-9]|3[01])\./.test(ip) ||
+          /^f[cd][0-9a-f]{2}:/.test(ip) || /^fe[89ab][0-9a-f]:/.test(ip);  // ★ R-1：IPv6 ULA/链路本地也属私网
         try {
           const url = new URL(injectUrl);
-          const hostname = url.hostname;
+          // ★ N-3 修复（RoundB前复核）：IPv6 字面量主机名带方括号（[fd00:ec2::254]）→ 不匹 IPv4 正则/localhost，
+          //   dns.lookup 必失败，IPv6 ULA/链路本地正则与 fd00 单拦对字面量全成死代码。去括号让字面量走同一校验路径（失败方向不变：解析不了=拒）
+          const hostname = url.hostname.replace(/^\[|\]$/g, '');
           // 拒绝链路本地和元数据地址（但放行 127.0.0.1 本机模式）
           if (hostname.startsWith('169.254.') || hostname.includes('metadata')) {
             log(`⚠️ 拒绝注册：injectUrl 指向受限地址 ${hostname}`);
             return { ok: false, error: 'injectUrl 指向受限地址（链路本地/元数据）' };
+          }
+          let ip = hostname;
+          if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) && hostname !== 'localhost') {
+            try {
+              // ★ R-1 修复：DNS 加 3s 超时——不可达 DNS 不得把 /register 请求挂死
+              ip = await Promise.race([
+                dns.promises.lookup(hostname).then((r) => r.address),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('DNS 解析超时(3s)')), 3000)),
+              ]);
+            }
+            catch (e) {
+              log(`⚠️ 拒绝注册：injectUrl 主机名无法解析 ${hostname}（${e.message}）`);
+              return { ok: false, error: 'injectUrl 主机名无法解析' };
+            }
+          }
+          if (ip === 'fd00:ec2::254') {   // ★ R-1：AWS IPv6 元数据地址（落在 ULA 段内，单独拦）
+            log(`⚠️ 拒绝注册：injectUrl 指向元数据地址 ${ip}`);
+            return { ok: false, error: 'injectUrl 指向受限地址（元数据）' };
+          }
+          if (!isPrivateIp(ip)) {
+            log(`⚠️ 拒绝注册：injectUrl 解析为非私网地址 ${ip}（hostname=${hostname}）`);
+            return { ok: false, error: 'injectUrl 必须为私网局域网地址或回环' };
           }
           // 端口白名单（8899-8999）- 可通过环境变量覆盖
           const port = parseInt(url.port, 10);
@@ -802,6 +1017,25 @@ async function doRun(Lark) {
         // ★ BUG-07 修复：session_id 用于多会话路由
         const sessionId = String(b.session_id || b.session || ''); // 兼容旧字段名
         const newAlias = String(b.alias || '');
+        // ★ 2026-12-30 修复：存储客户端公钥，用于加密注入命令
+        // ★ 审计修复：公钥必须是可解析的 RSA（旧客户端可能报 Ed25519/坏键 → 后续加密必炸 unsupported）
+        //   无效公钥 → 不存（该目标拒绝 push 投递，fail-closed，见 lanInject），并告警
+        let sshPublicKey = '';
+        const rawKey = String(b.ssh_public_key || '');
+        if (rawKey) {
+          try {
+            const ko = crypto.createPublicKey(rawKey);
+            if (ko.asymmetricKeyType !== 'rsa') {
+              log(`⚠️ 拒绝无效公钥（${ko.asymmetricKeyType}，需 RSA）：workspace=${ws}`);
+            } else if ((ko.asymmetricKeyDetails?.modulusLength || 0) !== 2048) {
+              // ★ B-10 补（RoundB前复核）：不只拒 <2048——>2048 也拒：client 解密硬切 256B encKey 块（blob.subarray(0,256)），
+              //   4096 位注册放行但解密必 oaep decoding error（复核方实测）→ 协议只支持 2048，注册即拒非 2048
+              log(`⚠️ 拒绝公钥（${ko.asymmetricKeyDetails?.modulusLength}-bit ≠ 2048，client 解密硬切 256B 块）：workspace=${ws}`);
+            } else sshPublicKey = rawKey;
+          } catch (e) {
+            log(`⚠️ 拒绝无效公钥（解析失败：${e.message}）：workspace=${ws}`);
+          }
+        }
         // ★ 全局别名冲突检测（2026-12-25）：同别名被多个 workspace 占用 → 警告 + 回冲突信息给 client（不拒注册，但路由会不确定）
         let aliasConflict = null;
         if (newAlias) {
@@ -835,13 +1069,15 @@ async function doRun(Lark) {
           caps: Array.isArray(b.caps) ? b.caps.slice(0, 8) : [],
           at: Date.now(),
           fail: 0,
+          // ★ 2026-12-30 修复：存储客户端公钥，用于加密注入命令
+          sshPublicKey,
         });
         // ★ 2026-12-27 别名持久化：注册时把别名存到桥（pi 重启后能恢复）
         if (newAlias) aliasSave(ws, newAlias);
         log('注册 agent：' + ws + ' @' + ipPort + (newAlias ? '（别名 ' + newAlias + '）' : '') + (sessionId ? ' (session=' + sessionId + ')' : '') + ' -> ' + injectUrl);
         return { workspace: ws, agents: lanAgents.size, aliasConflict, nameConflict };
       },
-      onPull: async (ws, wait, srcIp) => {
+      onPull: async (ws, wait, srcIp, clientPort, pullSignal) => {
         // ★ BUG-06 修复：lease 机制 —— 取走消息后标记为"已租"，等待 ACK
         // ★ BUG-07 修复：按 session_id 路由（如果提供）
         // ★ 2026-12-28 pull 队列按来源 IP 隔离：srcIp + ws → 映射到 ip:port 查队列
@@ -849,7 +1085,9 @@ async function doRun(Lark) {
         const now = Date.now();
         // 映射：从 lanAgents 找 workspace===ws 且 injectUrl host===srcIp 的条目 → ip:port
         let inboxKey = ws; // 默认回退纯 ws（兼容旧行为/找不到时）
-        if (srcIp) {
+        // ★ B-8 修复：client 带自身端口 → 直接 ip:port 精确定位（同名同机歧义彻底解决）；旧 client 不带 → 走 srcIp 映射
+        if (clientPort && srcIp && lanAgents.has(`${srcIp}:${clientPort}`)) inboxKey = `${srcIp}:${clientPort}`;
+        if (inboxKey === ws && srcIp) {
           for (const [ipPort, v] of lanAgents) {
             if (String(v.workspace || '') === ws) {
               const m = String(v.injectUrl || '').match(/https?:\/\/([^:/]+):/);
@@ -860,13 +1098,16 @@ async function doRun(Lark) {
         const pick = (item) => {
           // 标记为已租
           item.leasedAt = now;
+          // ★ 2026-12-30 审计 M-3：lease_token 全串存到 item——ACK 时全串精确比对（旧代码只取 id → 任何人可 ACK 他人消息）
+          item.leaseToken = `lease_${item.id}_${now}`;
           return {
             id: item.id,
             text: item.text || '',
             workspace: ws,
             session_id: item.sessionId || '', // ★ BUG-07：返回目标 session_id
             chat_id: item.chatId || undefined,
-            lease_token: `lease_${item.id}_${now}`, // 用于 ACK 验证
+            image: item.image ? { b64: item.image.b64, mime: item.image.mimeType } : undefined, // ★ B-4：图片随 pull 下发
+            lease_token: item.leaseToken, // 用于 ACK 验证
           };
         };
 
@@ -890,17 +1131,20 @@ async function doRun(Lark) {
 
         cleanup();
         const q = lanInbox.get(inboxKey) || [];
-        // ★ BUG-07：优先找匹配 session_id 的消息，其次找无 session_id 的（向后兼容）
-        const item = q.find(i => i.sessionId && i.sessionId === ws) || q.find(i => !i.leasedAt);
+        // ★ B-8 修复：旧比较 sessionId===ws 恒假（sessionId 是会话 UUID、ws 是工作区名）→ 死代码。
+        //   改比「当前注册会话」（该 agent 注册时的 session）；匹配不到 → 退回任意未租（向后兼容）。
+        const curSess = String(lanAgents.get(inboxKey)?.session || '');
+        const item = (curSess ? q.find(i => i.sessionId && i.sessionId === curSess) : null) || q.find(i => !i.leasedAt);
         if (item) return pick(item);
 
         if (wait > 0) {
           const t0 = Date.now();
           while (Date.now() - t0 < wait * 1000) {
+            if (pullSignal?.aborted) return { text: null, workspace: ws }; // ★ B-16(c)-2：client 断连 → 提前退出，不空转满 wait
             await new Promise((r) => setTimeout(r, 500));
             cleanup();
             const qq = lanInbox.get(inboxKey) || [];
-            const it = qq.find(i => i.sessionId && i.sessionId === ws) || qq.find(i => !i.leasedAt);
+            const it = (curSess ? qq.find(i => i.sessionId && i.sessionId === curSess) : null) || qq.find(i => !i.leasedAt);
             if (it) return pick(it);
           }
         }
@@ -910,22 +1154,20 @@ async function doRun(Lark) {
       // ★ BUG-06 修复：ACK 接口 —— client 确认收到后删除消息
       onAck: async (leaseToken) => {
         if (!leaseToken) return { ok: false, error: 'missing lease_token' };
-        const parts = String(leaseToken).split('_');
-        if (parts.length !== 3 || parts[0] !== 'lease') return { ok: false, error: 'invalid lease_token format' };
-        const msgId = Number(parts[1]);
-        
-        // 遍历所有 workspace 找这条消息
+        // ★ 2026-12-30 审计 M-3：全串精确匹配（id+毫秒时间戳）——旧代码只取 id 遍历，
+        //   知道 lease_<id>_<任意> 格式即可 ACK 他人消息 → 消息静默丢失。全串匹配 = 证明你持有发给你那次租约。
+        const lt = String(leaseToken);
         for (const [ws, q] of lanInbox.entries()) {
-          const idx = q.findIndex(i => i.id === msgId);
+          const idx = q.findIndex(i => i.leaseToken && i.leaseToken === lt);
           if (idx >= 0) {
             q[idx].ackedAt = Date.now();
-            log(`✓ 消息 ${msgId} 已 ACK (workspace=${ws})`);
+            log(`✓ 消息 ${q[idx].id} 已 ACK (workspace=${ws})`);
             // 触发快照
             scheduleSnapshot();
             return { ok: true, workspace: ws };
           }
         }
-        return { ok: false, error: 'message not found or already acked' };
+        return { ok: false, error: 'message not found or lease mismatch' };
       },
       // ★ 2026-12-27 别名持久化：client 存/取别名
       onAliasSave: async (ws, aliasVal) => {
@@ -938,18 +1180,27 @@ async function doRun(Lark) {
         const a = aliasRestore(ws);
         return { ok: true, workspace: ws, alias: a || null };
       },
-      onSend: async (text) => {
+      onSend: async (text, b) => {
         if (!text) return { ok: false, error: 'empty text' };
-        await reply(cfg.defaultChatId || '', '来自 agent', String(text).slice(0, 3000));
+        // ★ 2026-12-30 审计低-4：支持调用方指定 chat_id（旧代码恒用 defaultChatId → `!` 命令回执错投/发不出）
+        const chat = (b && b.chat_id) || cfg.defaultChatId || '';
+        await reply(chat, '来自 agent', String(text).slice(0, 3000));
         return { ok: true };
       },
       onInject: async (b) => {
         const ws = String(b.workspace || 'default');
-        const arr = lanInbox.get(ws) || [];
+        // ★ B-6/B-8 修复：旧代码按裸 ws key 入队——但 client 按 ip:port key 拉 → /inject 入队的消息永远拉不到（静默丢失）。
+        //   现在：裸名必须唯一命中已注册 agent → 按其 ip:port 入队；同名多个 → 拒绝并返回候选（绝不猜）。
+        const injCands = lanMatchesByName(ws);
+        if (injCands.length > 1) {
+          return { ok: false, error: `target '${ws}' ambiguous: ${injCands.map((v) => ipPortOf(v.injectUrl)).join(', ')} — use workspace:port`, candidates: injCands.map((v) => ipPortOf(v.injectUrl)) };
+        }
+        const wsKey = injCands[0] ? ipPortOf(injCands[0].injectUrl) : ws;
+        const arr = lanInbox.get(wsKey) || [];
         
-        // ★ BUG-08 修复：队列容量限制
-        if (arr.length >= QUEUE_MAX) {
-          log(`⚠️ 队列已满 (${QUEUE_MAX})，拒绝消息 workspace=${ws}`);
+        // ★ BUG-08 修复：队列容量限制（★ B-15：INBOX_MAX——原名 QUEUE_MAX 与顶层投递队列(=3)同名遮蔽，语义混乱）
+        if (arr.length >= INBOX_MAX) {
+          log(`⚠️ 队列已满 (${INBOX_MAX})，拒绝消息 key=${wsKey}`);
           return { ok: false, error: 'queue full', workspace: ws };
         }
         
@@ -962,8 +1213,8 @@ async function doRun(Lark) {
           leasedAt: null,
           ackedAt: null,
         });
-        lanInbox.set(ws, arr);
-        log(`入队消息 ${msgId} → workspace=${ws} (queued=${arr.length})`);
+        lanInbox.set(wsKey, arr);
+        log(`入队消息 ${msgId} → key=${wsKey} (queued=${arr.length})`);
         scheduleSnapshot();
         return { ok: true, queued: arr.length, workspace: ws, id: msgId };
       },
@@ -1074,18 +1325,11 @@ async function doRun(Lark) {
         // 白名单：每条消息重读配置 → 改文件即时生效
         const cur = loadConfig();
         if (!(cur.allow || []).includes(openId)) {
-          // 自举：白名单为空（或显式 autoEnroll=true）时，登记第一个发消息的人。
-          // 登记后就锁死；想再登记必须手工加。这样首次使用不用来回改配置。
-          if ((cur.allow || []).length === 0 || cur.autoEnroll === true) {
-            cur.allow = [...(cur.allow || []), openId];
-            saveConfig(cur);
-            log(`AUTO-ENROLL open_id=${openId} 已写入白名单（此后不再自动登记；要额外登记请手工编辑 .secrets/feishu.json）`);
-            await reply(chatId, '已登记 ✅', `你已被自动加入白名单。\nopen_id: ${openId}\n\n直接发任意文本即可（我会在这台 Mac 上跑 pi）；\n/ping 活着吗　/status 状态　/help 说明`);
-            return;
-          }
+          // ★ 2026-12-30 审计 H-6 收紧：移除自举自动登记与 autoEnroll 自动放行——
+          //   旧代码：谁先私聊机器人谁拿权限，且 autoEnroll=true 时任何人自动进白名单=白名单完全失效（可驱动本地 pi 执行）。
+          //   现在：未授权一律只回显 open_id、绝不执行、绝不写配置；登记必须手工（兼修审计低-6：不再记录未授权消息内容）。
           log(`UNAUTHORIZED open_id=${openId} — 可在 .secrets/feishu.json 的 allow 里加这一行`);
-          log(`  text: ${text.slice(0, 60)}`);
-          await reply(chatId, '未授权', `你的 open_id：\n${openId}\n\n把它加进 .secrets/feishu.json 的 "allow" 数组即可（改完立即生效）。`);
+          await reply(chatId, '未授权', `你的 open_id：\n${openId}\n\n把它加进 .secrets/feishu.json 的 "allow" 数组即可（改完立即生效）。\n出于安全，已不支持自动登记（2026-12-30 审计收紧）。`);
           return;
         }
 
@@ -1093,6 +1337,14 @@ async function doRun(Lark) {
         // ★ P1-0b：合并跨机 lanAgents（带 alias）→ 手机 @别名 能命中跨机会话
         const route = pickTarget(text, lanAgentsToSessions(lanAgents));
         const cmdText = route.text;
+        // ★ 2026-12-30 同名斜杠寻址：/temp 命中两个 temp → 不猜目标，列候选要精确指定
+        if (route.ambiguous) {
+          const ex = (s) => '@' + s.workspace + (s.port ? ':' + s.port : '');
+          const list = route.ambiguous.map((s) => `  ${ex(s)}${s.alias ? '（别名 ' + s.alias + '）' : ''}`).join('\n');
+          const first = route.ambiguous[0];
+          await reply(chatId, '同名会话', `「${route.ambiguousWord}」匹配到 ${route.ambiguous.length} 个会话：\n${list}\n\n带端口精确指定，如：${ex(first)} 你的问题`);
+          return;
+        }
         if (cmdText === '/ping') {
           const live = liveSessions();
           await reply(chatId, 'pong', '桥在跑 ✅\n\n活着的 pi 会话：\n' + fmtSessions(live) + '\n\n（用 @工作区名 指定；不带前缀=心跳最新的那个）');
@@ -1133,9 +1385,57 @@ async function doRun(Lark) {
             await reply(chatId, '用法错误', '用法：/setalias <workspace> <new-name>\n例：/setalias AIgateway 小明');
             return;
           }
-          const [, ws, newName] = parts;
-          // 先查目标 workspace 是否可达（★ 2026-12-27 用户要求：没上线就拒绝）
-          const tgt = lanAgentsGet(ws);
+          const [, wsInput, newName] = parts;
+          
+          // ★ 2026-12-30 修复：解析 workspace:port 格式（如 temp:8093）
+          //   原来直接把 temp:8093 当作 workspace 名，导致找不到目标
+          //   现在解析出 workspace 和 port，分别处理
+          let ws = wsInput;
+          let targetPort = null;
+          const wsPortMatch = wsInput.match(/^([^:]+):(\d+)$/);
+          if (wsPortMatch) {
+            ws = wsPortMatch[1];
+            targetPort = wsPortMatch[2];
+          }
+          
+          // ★ 2026-12-29 撞名检测：多个同名 workspace 时，要求用户用端口精确指定
+          const sameNameAgents = [];
+          for (const [ipPort, v] of lanAgents) {
+            if (String(v.workspace || '').toLowerCase() === ws.toLowerCase()) {
+              sameNameAgents.push({ ipPort, workspace: v.workspace, injectUrl: v.injectUrl });
+            }
+          }
+          
+          // ★ 2026-12-30 修复：如果指定了端口，直接找对应端口的 agent
+          let tgt = null;
+          if (targetPort) {
+            // 指定了端口 → 直接找对应端口的 agent
+            for (const [ipPort, v] of lanAgents) {
+              const port = ipPort.split(':')[1];
+              if (port === targetPort && String(v.workspace || '').toLowerCase() === ws.toLowerCase()) {
+                tgt = v;
+                break;
+              }
+            }
+            if (!tgt) {
+              await reply(chatId, '拒绝：目标未上线',
+                `找不到 workspace「${ws}」端口 ${targetPort} 的在线 agent。\n` +
+                `已注册的局域网 agent：${lanAgents.size ? [...lanAgents.keys()].join(', ') : '(无)'}`);
+              return;
+            }
+          } else {
+            // 未指定端口 → 检查是否有多个同名 workspace
+            if (sameNameAgents.length > 1) {
+              // 多个同名 workspace → 要求用户用端口精确指定
+              const list = sameNameAgents.map(a => `  @${a.workspace}:${a.ipPort.split(':')[1]}`).join('\n');
+              await reply(chatId, '需要精确指定',
+                `发现多个同名工作区「${ws}」，请用端口精确指定：\n${list}\n\n` +
+                `例：/setalias ${ws}:8901 ${newName}`);
+              return;
+            }
+            // 先查目标 workspace 是否可达（★ 2026-12-27 用户要求：没上线就拒绝）
+            tgt = lanAgentsGet(ws);
+          }
           if (!tgt || !tgt.injectUrl) {
             await reply(chatId, '拒绝：目标未上线',
               `workspace「${ws}」没有在线的注入端点，无法设置别名。\n` +
@@ -1144,7 +1444,7 @@ async function doRun(Lark) {
             return;
           }
           // 转发 /feishu-sync alias <newName> 到目标机器
-          const inj = await lanInject(tgt.injectUrl, tgt.token, `/feishu-sync alias ${newName}`, chatId);
+          const inj = await lanInject(tgt.injectUrl, tgt.token, `/feishu-sync alias ${newName}`, chatId, 6000, null, tgt.sshPublicKey);
           if (inj.ok) {
             // ★ 2026-12-27 别名持久化：成功设别名后存到桥（pi 重启后能恢复）
             aliasSave(ws, newName);
@@ -1176,9 +1476,15 @@ async function doRun(Lark) {
         // ★ BUG-8（2026-12-05 实测）：跨机投递以前是死代码 —— 点名的 workspace 本机没有就直接 return，
         //   lanAgents 那条分支永远走不到 ✗。现在：先查局域网已注册 agent，投递成功就返回。
         if (route.missed) {
-          const lanHit = lanAgentsGet(String(route.missed));
+          // ★ B-6 修复：裸名跨机查找先判唯一——同名多 agent → 返回候选，绝不猜
+          const missedCands = lanMatchesByName(route.missed);
+          if (missedCands.length > 1) {
+            await reply(chatId, '目标名歧义', missedCands.map((v) => `${v.workspace} @ ${ipPortOf(v.injectUrl)}`).join('\n') + '\n请用 workspace:port 指定（如 temp.8900）');
+            return;
+          }
+          const lanHit = missedCands[0];
           if (lanHit && lanHit.injectUrl) {
-            const inj = await lanInject(lanHit.injectUrl, lanHit.token, route.text, chatId);
+            const inj = await lanInject(lanHit.injectUrl, lanHit.token, route.text, chatId, 6000, imagePayload, lanHit.sshPublicKey);
             if (inj.ok) {
               // 端点自己执行掉的命令 → 把回执原样带回去（不然手机只看到“已投递”）
               if (inj.reply) await reply(chatId, inj.handled ? '命令已执行 ✅' : 'pi ✅', inj.reply);
@@ -1217,9 +1523,15 @@ async function doRun(Lark) {
         queue.push(async () => {
           // 先看局域网里有没有同名 workspace 的 agent（没有本地会话时）
           if (!tgt) {
-            const lan = lanAgentsGet(String(route.workspace || ''));
+            // ★ B-6 修复：裸名查找先判唯一（同名多 → 候选，绝不猜）
+            const wsCands = lanMatchesByName(route.workspace || '');
+            if (wsCands.length > 1) {
+              await reply(chatId, '目标名歧义', wsCands.map((v) => `${v.workspace} @ ${ipPortOf(v.injectUrl)}`).join('\n') + '\n请用 workspace:port 指定');
+              return;
+            }
+            const lan = wsCands[0];
             if (lan) {
-              const inj = await lanInject(lan.injectUrl, lan.token, route.text, chatId);
+              const inj = await lanInject(lan.injectUrl, lan.token, route.text, chatId, 6000, imagePayload, lan.sshPublicKey);
               if (inj.ok) {
                 if (inj.reply) await reply(chatId, inj.handled ? '命令已执行 ✅' : 'pi ✅', inj.reply);
                 else await reply(chatId, '已投递 → @' + route.workspace + '（局域网）', route.text.slice(0, 160));
@@ -1229,14 +1541,14 @@ async function doRun(Lark) {
             }
             // ★ BUG-07 修复：入队时携带 session_id（如果目标 agent 有注册 session）
             const targetWs = String(route.workspace || 'default');
-            const targetAgent = lanAgentsGet(targetWs);
+            const targetAgent = lanMatchesByName(targetWs)[0];   // ★ B-6：唯一性已由上方 guard 保证，这里只取单命中
             const targetSession = targetAgent ? targetAgent.session : '';
             // ★ 2026-12-28 入队 key 改 ip:port（从目标 agent 的 injectUrl 提取；拿不到回退纯 ws）
             const inboxKey = targetAgent ? ipPortOf(targetAgent.injectUrl) : targetWs;
             const arr = lanInbox.get(inboxKey) || [];
             // ★ 2026-12-27 修：入队必须带 id（否则 lease_token=lease_undefined → ACK 失败 → 反复重入队）
             const msgId = ++msgIdCounter;
-            arr.push({ id: msgId, text: route.text, chatId, sessionId: targetSession, createdAt: Date.now(), leasedAt: null, ackedAt: null });
+            arr.push({ id: msgId, text: route.text, chatId, sessionId: targetSession, image: imagePayload || undefined, createdAt: Date.now(), leasedAt: null, ackedAt: null });
             lanInbox.set(inboxKey, arr);
             scheduleSnapshot();
           }
@@ -1244,9 +1556,10 @@ async function doRun(Lark) {
           //   injectToSession 用 127.0.0.1 探的是桥本机 → 必败 → 误报"无会话,另起进程" ✗
           //   正解：lanAgents 有同 workspace 的 injectUrl（远端地址）→ 优先跨机 lanInject
           let inj = { ok: false };
-          const lanForTgt = tgt ? lanAgentsGet(String(tgt.workspace || '')) : null;
+          // ★ 2026-12-30 修复：按路由命中的身份（ipPort/injectUrl）精确定位，不再裸名重查
+          const lanForTgt = tgt ? resolveLanAgent(tgt) : null;
           if (lanForTgt && lanForTgt.injectUrl) {
-            inj = await lanInject(lanForTgt.injectUrl, lanForTgt.token, route.text, chatId);
+            inj = await lanInject(lanForTgt.injectUrl, lanForTgt.token, route.text, chatId, 6000, imagePayload, lanForTgt.sshPublicKey);
             if (inj.ok) log(`跨机投递成功（${tgt.workspace} → ${lanForTgt.injectUrl}）`);
             else {
               // ★ 2026-12-25 pull 模式兜底（macOS 本地网络权限 → 桥进程连不到局域网）：
@@ -1257,7 +1570,8 @@ async function doRun(Lark) {
               const arr = lanInbox.get(inboxKey) || [];
               // ★ 2026-12-27 修：入队必须带 id（否则 lease_token=lease_undefined → ACK 失败 → 反复重入队）
               const msgId = ++msgIdCounter;
-              arr.push({ id: msgId, text: route.text, chatId, createdAt: Date.now(), leasedAt: null, ackedAt: null });
+              // ★ B-4/B-8 修复：这处入队原本漏 sessionId（push 失败路径 session 路由静默丢）+ 没带图片
+              arr.push({ id: msgId, text: route.text, chatId, sessionId: lanForTgt.session || '', image: imagePayload || undefined, createdAt: Date.now(), leasedAt: null, ackedAt: null });
               lanInbox.set(inboxKey, arr);
               scheduleSnapshot();
               log(`跨机投递失败（${lanForTgt.injectUrl}：${inj.error || inj.status}）→ 已入 pull 队列（${inboxKey}，共 ${arr.length} 条）`);
@@ -1275,15 +1589,18 @@ async function doRun(Lark) {
             }
             // 回执里直接显示目标会话的镜像状态 —— 否则"没收到回答"根本看不出原因（踩过）
             // ★ 修复：mirror 字段未从扩展暴露，默认视为开启（避免误报"旧版扩展"）
-            const mState = tgt.mirror === false ? '❌ 关' : '✅ 开';
-            const mMode = tgt.mode || 'feishu';
-            const warn = (tgt.mirror === false)
-              ? '\n⚠️ 该会话的镜像已关闭 → 回答不会推给你（在那个窗口里跑 /feishu-sync on）'
-              : (tgt.mirror === undefined
-                  ? '\n⚠️ 该会话跑的是旧版扩展 → 回答可能不会推回；在那个窗口里 /reload 一次'
-                  : '');
+            // ★ B-7 修复：tgt 可能为 null（本机注入成功但无本地会话命中）——旧代码 tgt.mirror 直接空指针崩溃，
+            //   而下一行 reply 却写了 tgt ? 守卫（自相矛盾）。崩溃在 queue 工作区 = 未处理 rejection，消息静默丢。
+            const mState = tgt ? (tgt.mirror === false ? '❌ 关' : '✅ 开') : '未知';
+            const mMode = tgt?.mode || 'feishu';
+            const warn = !tgt ? ''
+              : (tgt.mirror === false)
+                ? '\n⚠️ 该会话的镜像已关闭 → 回答不会推给你（在那个窗口里跑 /feishu-sync on）'
+                : (tgt.mirror === undefined
+                    ? '\n⚠️ 该会话跑的是旧版扩展 → 回答可能不会推回；在那个窗口里 /reload 一次'
+                    : '');
             await reply(chatId, tgt ? `已投递 → @${tgt.workspace}` : '已投递',
-              `${route.text.slice(0, 160)}${inj.queued ? '\n（pi 正在忙，已排队）' : ''}\n\n镜像=${mState} 模式=${mMode} 端口=${tgt.port}${warn}${ahead ? `\n（前面还有 ${ahead} 条）` : ''}`);
+              `${route.text.slice(0, 160)}${inj.queued ? '\n（pi 正在忙，已排队）' : ''}\n\n镜像=${mState} 模式=${mMode} 端口=${tgt?.port ?? '?'}${warn}${ahead ? `\n（前面还有 ${ahead} 条）` : ''}`);
             return;
           }
           await reply(chatId, 'pi 运行中（无会话，另起进程）', `收到：${route.text.slice(0, 200)}${ahead ? `\n（前面还有 ${ahead} 个任务）` : ''}`);
@@ -1356,7 +1673,7 @@ if (process.argv.includes('--inject-test')) {
 
 const mode = process.argv[2] || '--run';
 if (mode === '--setup') {
-  console.log(`npm install --prefix "${DEPS}" @larksuiteoapi/node-sdk`);
+  console.log(`npm install --prefix "${depsDir()}" @larksuiteoapi/node-sdk`);
 } else if (mode === '--whoami') {
   const Lark = requireLark();
   const cfg = loadConfig();

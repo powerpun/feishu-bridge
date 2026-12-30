@@ -81,4 +81,6 @@ never ship `.secrets/feishu.json`.
 
 [MIT](../LICENSE) · Copyright (c) 2026 feishu-bridge contributors
 
-Full text: [`LICENSE`](LICENSE) (same MIT text as the repository root).
+No additional restriction; see [`LICENSE`](LICENSE) (same MIT text as the repository root).
+
+
