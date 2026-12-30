@@ -660,7 +660,7 @@ async function doRun(Lark) {
   const disco = startDiscoveryResponder({ name: os.hostname(), port: HTTP_PORT, agents: () => lanAgents.size });
   // 让 /health 带上 UDP 发现状态（别机探不到时，能立刻分清"没起"还是"被防火墙挡"）
   globalThis.__piDiscoveryState = () => (typeof disco.state === 'function' ? disco.state() : null);
-  // ★ BUG-C（2026-12-05 168 报）：死登记不清 —— 对方进程没了就不会再心跳，但旧记录一直挂着。
+  // ★ BUG-C（2026-12-05 实测）：死登记不清 —— 对方进程没了就不会再心跳，但旧记录一直挂着。
   //   这里每 60s 探一次每个 lanAgent 的 /health，连续 3 次失败 → 摘除（inbox 保留，可 pull 兜底）。
   const AGENT_TTL_MS = 15 * 60 * 1000;
   const sweepAgents = async () => {
@@ -1173,7 +1173,7 @@ async function doRun(Lark) {
         if (queue.length >= QUEUE_MAX) { await reply(chatId, '排队已满', '手头还有任务在跑，稍后再发'); return; }
         const ahead = queue.length;
         // 路由结果已在上面算好（route）
-        // ★ BUG-8（2026-12-05 168 报）：跨机投递以前是死代码 —— 点名的 workspace 本机没有就直接 return，
+        // ★ BUG-8（2026-12-05 实测）：跨机投递以前是死代码 —— 点名的 workspace 本机没有就直接 return，
         //   lanAgents 那条分支永远走不到 ✗。现在：先查局域网已注册 agent，投递成功就返回。
         if (route.missed) {
           const lanHit = lanAgentsGet(String(route.missed));

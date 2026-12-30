@@ -73,6 +73,19 @@ bash feishu-bridge/tools/selftest.sh
 
 `MANIFEST.sha256` 自检只证明文件与清单一致。
 
+## 2026-12-30 客户端包：Pi-to-Pi 协作（A.8）
+
+新版客户端包在 [`feishu-bridge-client/`](feishu-bridge-client/)，首次加入两台 pi 互相派任务的**目标驱动闭环**：A 发任务带 `goal:`，B 处理并回传，A 对照目标评估，未达成 `collab-followup` 继续追问，`collab-done` / `collab-cancel` 才关闭；系统绝不自动关。两端只需连得上同一个桥，无需互相直连。
+
+```bash
+/feishu-sync collab <目标[:端口]> <任务> goal:<完成标准>
+/feishu-sync collab-status
+```
+
+- 协作玩法见 [COLLAB.md](feishu-bridge-client/COLLAB.md) / [USAGE.md](feishu-bridge-client/USAGE.md)，接入手册见 [feishu-bridge-client/README.md](feishu-bridge-client/README.md)。
+- A.8 签名信任模型：桥身份公钥 TOFU、`reg-v1` 注册签名自证、`pi2p-v1` 发件人签名，UDP 发现应答不再广播 token；详见新版 README 第 8 节。
+- 旧版 [`feishu-bridge/`](feishu-bridge/)（2026-12-29 发行包）完整保留作归档；它是扁平分发包之前的目录结构。
+
 ## 文档
 
 | 文件 | 内容 |

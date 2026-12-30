@@ -319,7 +319,7 @@ export default function (pi) {
   }, 1500);
   const INJECT_TOKEN = process.env.PI_FEISHU_INJECT_TOKEN || '';
   let bridgeState = null; // 'ok' | 'down' | null(未试过)
-  // ★ BUG-1（2026-12-05 168 报）：多网卡机器上 os.networkInterfaces() 第一张可能是
+  // ★ BUG-1（2026-12-05 实测）：多网卡机器上 os.networkInterfaces() 第一张可能是
   //   Hyper-V/WSL 虚拟网卡（172.24.x）→ 注册给桥的 injectUrl 对方根本连不上 ✗
   //   规则：① 显式 $PI_FEISHU_INJECT_HOST 优先 ② 与 PI_BRIDGE_URL 同 /24 的地址 ③ 退而取第一张
   function lanIp() {
@@ -495,7 +495,7 @@ export default function (pi) {
   }
 
   async function sendText(text) {
-    // ★ BUG-9（2026-12-05 168 报）：客户端机器上没有 feishu.json，直连飞书 API 必失败 →
+    // ★ BUG-9（2026-12-05 实测）：客户端机器上没有 feishu.json，直连飞书 API 必失败 →
     //   默认**走中枢代发**（PI_BRIDGE_URL 指向 161 时用它的 POST /send）
     //   关掉：PI_FEISHU_VIA_HUB=0（比如中枢没起时退回本机直连）
     const hub = String(BRIDGE_URL || '').replace(/\/+$/, '');
@@ -595,7 +595,7 @@ export default function (pi) {
       }
       if (!mirror) return;
       if (mirrorMode === 'feishu' && MIRROR_MS > 0 && Date.now() > injectedUntil) {
-        // ★ BUG-A（2026-12-05 168 报）：以前这里**静默 return** → 手机上"某一轮之后就没消息了"，
+        // ★ BUG-A（2026-12-05 实测）：以前这里**静默 return** → 手机上"某一轮之后就没消息了"，
         //   分不清是没进桥/窗口过期/发送失败。现在：每 10 分钟最多记一条，并写进 /health。
         if (!skippedLoggedAt || Date.now() - skippedLoggedAt > 10 * 60 * 1000) {
           skippedLoggedAt = Date.now();
