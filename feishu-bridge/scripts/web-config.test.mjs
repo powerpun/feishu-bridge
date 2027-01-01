@@ -32,8 +32,10 @@ function req(method, path, body, token, raw = false) {
     if (data) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = Buffer.byteLength(data); }
     if (token) headers['Authorization'] = 'Bearer ' + token;
     const r = http.request({ port: PORT, method, path, headers }, (res) => {
-      let s = ''; res.on('data', (c) => s += c); res.on('end', () => resolve({ status: res.statusCode, body: raw ? s : JSON.parse(s || '{}') }));
+      let s = ''; res.on('data', (c) => s += c); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: raw ? s : JSON.parse(s || '{}') }));
     });
+    // ★ 测试健壮性：ClientRequest 的 error（如服务端早拒拆连的 ECONNRESET）不接住会炸掉整个测试进程
+    r.on('error', (e) => resolve({ status: 0, headers: {}, body: raw ? '' : { ok: false, error: 'conn ' + e.code } }));
     if (data) r.write(data);
     r.end();
   });
@@ -48,6 +50,22 @@ server.listen(PORT, async () => {
     eq(r.status, 200);
     assert(r.body.startsWith('<!DOCTYPE html>'), 'html');
     assert(r.body.includes('飞书桥'), 'title');
+  });
+
+  await t('GET / 带 CSP 头（审计 P1-1：XSS 兜底）', async () => {
+    const r = await req('GET', '/', null, null, true);
+    const csp = (r.headers && r.headers['content-security-policy']) || '';
+    assert(csp.includes("connect-src 'self'"), 'connect-src self（外传数据被禁）');
+    assert(csp.includes("frame-ancestors 'none'"), '防点击劫持');
+    assert(csp.includes("img-src 'none'"), '禁图像信标');
+  });
+
+  await t('GET / 用户表渲染不再拼 innerHTML（审计 P1-1）', async () => {
+    const r = await req('GET', '/', null, null, true);
+    // 旧版特征：tr.innerHTML = '<td>' + u.username ...；新版应为 textContent/createElement
+    assert(!r.body.includes("tr.innerHTML = '<td>'"), 'innerHTML 拼接已移除');
+    assert(r.body.includes('textContent = u.username'), '改用 textContent');
+    assert(r.body.includes("addEventListener('click'"), '删除按钮改事件绑定');
   });
 
   await t('未登录访问 /api/users → 401', async () => {
@@ -93,6 +111,12 @@ server.listen(PORT, async () => {
     eq(r.body.ok, true);
   });
 
+  await t('POST /api/users 白名单拒 XSS 用户名 → 400（审计 P1-1）', async () => {
+    const r = await req('POST', '/api/users', { username: '<img src=x onerror=alert(1)>', password: 'pw123456', appId: 'cli_x', appSecret: 'sec' }, token);
+    eq(r.status, 400);
+    eq(r.body.ok, false);
+  });
+
   await t('增用户后列表含新用户', async () => {
     const r = await req('GET', '/api/users', null, token);
     const u = r.body.users.find((x) => x.username === 'test_zs');
@@ -124,11 +148,28 @@ server.listen(PORT, async () => {
     eq(r.body.ok, false);
   });
 
-  await t('DELETE /api/users 删用户', async () => {
-    const r = await req('DELETE', '/api/users', { username: 'test_zs' }, token);
+  await t('DELETE /api/users 删用户（N-1：只能删自己）', async () => {
+    // ★ N-1 修复：DELETE 校验归属——test_zs 用自己的 token 删自己（旧代码无校验，default 可删任意人）
+    const login = await req('POST', '/api/login', { username: 'test_zs', password: 'newpw' });
+    eq(login.status, 200);
+    const r = await req('DELETE', '/api/users', { username: 'test_zs' }, login.body.token);
     eq(r.status, 200);
     const list = await req('GET', '/api/users', null, token);
     assert(!list.body.users.find((x) => x.username === 'test_zs'), 'deleted');
+  });
+
+  await t('DELETE /api/users 越权删他人 → 403（N-1）', async () => {
+    await req('POST', '/api/users', { username: 'test_vic', password: 'p', appId: 'a', appSecret: 's' }, token);
+    const r = await req('DELETE', '/api/users', { username: 'test_vic' }, token);
+    eq(r.status, 403);
+    eq(r.body.ok, false);
+  });
+
+  await t('POST /api/login 超大body(>4MB) → 413（N-2）', async () => {
+    // ★ N-2 修复：配置页自己的 body() 也有 4MB 上限——旧代码整个读进内存再当错误凭据处理
+    // ★ 服务端已改为「读完不累积再回 413」→ 本用例应确定性 413（不再 RST 竞态）
+    const r = await req('POST', '/api/login', { username: 'default', password: 'x'.repeat(5 * 1024 * 1024) });
+    eq(r.status, 413, `期望 413，实际 ${r.status} ${JSON.stringify(r.body).slice(0, 60)}`);
   });
 
   await t('重名增用户 → 400', async () => {

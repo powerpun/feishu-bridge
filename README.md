@@ -73,15 +73,19 @@ bash feishu-bridge/tools/selftest.sh
 
 `MANIFEST.sha256` 自检只证明文件与清单一致。
 
-## 2026-12-30 A.8 更新：Pi-to-Pi 协作
+## Pi-to-Pi 协作与手机图片（A.8 / A.9）
 
-已按原路径替换 `feishu-bridge/` 下的客户端与桥文件，首次加入两台 pi 互相派任务的**目标驱动闭环**：A 发任务带 `goal:`，B 处理并回传，A 对照目标评估，未达成 `collab-followup` 继续追问，`collab-done` / `collab-cancel` 才关闭；系统绝不自动关。两端只需连得上同一个桥，无需互相直连。
+已按原路径替换 `feishu-bridge/` 下的客户端与桥文件，两台 pi 可互相派任务的**目标驱动闭环**：A 发任务带 `goal:`，B 处理并回传，A 对照目标评估，未达成 `collab-followup` 继续追问，`collab-done` / `collab-cancel` 才关闭；系统绝不自动关。两端只需连得上同一个桥，无需互相直连。
+
+> **collab 自 A.9 起默认关闭**（防协作消息误投到别的窗口污染会话上下文）。确需使用先 `/feishu-sync collab-on` 显式打开（内存态，`/reload` 后回到默认关闭）；关闭期间入站协作消息一律拒收不注入并回执告知发起方。
 
 ```bash
+/feishu-sync collab-on                                  # 显式打开（默认关闭）
 /feishu-sync collab <目标[:端口]> <任务> goal:<完成标准>
 /feishu-sync collab-status
 ```
 
+- 手机发图片已实测跑通：桥下载后存盘共享图片目录，`/images/<name>` 供 pi 自取并附路径给多模态模型读取（无需 base64 内联）。
 - 协作玩法见 [COLLAB.md](feishu-bridge/COLLAB.md) / [USAGE.md](feishu-bridge/USAGE.md)，接入手册见 [feishu-bridge/README.md](feishu-bridge/README.md)。
 - A.8 签名信任模型：桥身份公钥 TOFU、`reg-v1` 注册签名自证、`pi2p-v1` 发件人签名，UDP 发现应答不再广播 token；详见接入手册「安全边界与已知取舍」。
 

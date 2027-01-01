@@ -163,7 +163,7 @@ export default function (pi) {
         const j = await r.json().catch(() => ({}));
         if (j && j.text) {
           log(`pull 拉到消息（${String(j.text).length} 字，id=${j.id}）→ 注入当前会话`);
-          const out = await deliverIncoming(String(j.text), { chat_id: j.chat_id, image_b64: j.image?.b64, image_mime: j.image?.mime });
+          const out = await deliverIncoming(String(j.text), { chat_id: j.chat_id, image_b64: j.image?.b64, image_mime: j.image?.mime, image_name: j.image?.name || '' });
           if (out.status === 200) {
             // ★ BUG-06 修复：注入成功 → 调用 /ack 确认
             try {
@@ -749,7 +749,7 @@ export default function (pi) {
 
   async function sendText(text) {
     // ★ BUG-9（2026-12-05 实测）：客户端机器上没有 feishu.json，直连飞书 API 必失败 →
-    //   默认**走中枢代发**（PI_BRIDGE_URL 指向 161 时用它的 POST /send）
+    //   默认**走中枢代发**（PI_BRIDGE_URL 指向桥机时用它的 POST /send）
     //   关掉：PI_FEISHU_VIA_HUB=0（比如中枢没起时退回本机直连）
     const hub = String(BRIDGE_URL || '').replace(/\/+$/, '');
     const hubIsLocal = /^https?:\/\/(127\.0\.0\.1|localhost)\b/.test(hub);
@@ -885,6 +885,9 @@ export default function (pi) {
   const COLLAB_TIMEOUT_MIN = Math.max(1, Number(process.env.PI_COLLAB_TIMEOUT_MIN || 120));
   // id → { id, to, task, goal, rounds, status: pending|awaiting-eval|done|cancelled, lastEventAt, remindedAt }
   const collabState = new Map();
+  // ★ 2026-12-31 用户规则：collab 默认关闭（防协作消息污染会话上下文）——/feishu-sync collab-on 显式打开
+  //   内存态：/reload 或重启后回到默认关闭；关闭期间入站协作消息一律拒收不注入（回执同步告知发起方）
+  let collabEnabled = false;
 
   function formatCollabMessage(raw) {
     const t = String(raw || '').trim();
@@ -977,6 +980,7 @@ export default function (pi) {
 
   // 巡检（60s）：pending/awaiting-eval 超阈值未动 → 提醒催评估/追问（绝不自动关闭——目标未达成就不停）
   function collabSweep() {
+    if (!collabEnabled) return;   // ★ 关闭时不再注入提醒（存量任务状态保留，重新打开后恢复提醒）
     const now = Date.now();
     for (const e of collabState.values()) {
       if (e.status !== 'pending' && e.status !== 'awaiting-eval') continue;
@@ -999,20 +1003,36 @@ export default function (pi) {
   async function deliverIncoming(text, payload = {}) {
     // ★ B-4 修复：飞书图片落盘 + 路径附进文本——pi sendUserMessage 无原生图片参数（docs 已确认），
     //   落盘让多模态模型用 read 工具查看；旧代码还原了 image_b64 却无人消费（图片静默丢失）
-    if (payload.image_b64) {
+    if (payload.image_b64 || payload.image_name) {
       try {
         const imgDir = path.join(os.homedir(), '.pi', 'feishu-bridge', 'incoming');
         fs.mkdirSync(imgDir, { recursive: true });
-        const ext = String(payload.image_mime || '').includes('png') ? 'png' : 'jpg';
+        const mime = String(payload.image_mime || 'image/jpeg');
+        const ext = mime.includes('png') ? 'png' : mime.includes('gif') ? 'gif' : mime.includes('webp') ? 'webp' : 'jpg';
         const imgPath = path.join(imgDir, `img-${Date.now()}.${ext}`);
-        fs.writeFileSync(imgPath, Buffer.from(payload.image_b64, 'base64'));
-        text += `\n\n[飞书图片已存盘：${imgPath}（${payload.image_mime || 'image/jpeg'}）——如需查看图片内容，用 read 工具读取该文件]`;
-        log(`图片已存盘：${imgPath}（${String(payload.image_b64).length} b64 chars）`);
-      } catch (e) { logErr(`图片存盘失败：${e?.message || e}`); }
+        let buf;
+        if (payload.image_name) {
+          // ★ 2026-12-31 LAN 共享图片目录：从桥 /images/<name> 拉取（Bearer），替代 b64 内联（零 base64 损坏面）
+          const r = await fetch(`${BRIDGE_URL}/images/${encodeURIComponent(payload.image_name)}`, { headers: bridgeHeaders(), signal: AbortSignal.timeout(10000) });
+          if (!r.ok) throw new Error(`bridge /images HTTP ${r.status}`);
+          buf = Buffer.from(await r.arrayBuffer());
+        } else {
+          buf = Buffer.from(payload.image_b64, 'base64'); // 兜底：旧桥（b64 内联）
+        }
+        fs.writeFileSync(imgPath, buf);
+        text += `\n\n[飞书图片已存盘：${imgPath}（${mime}）——如需查看图片内容，用 read 工具读取该文件]`;
+        log(`图片已存盘：${imgPath}（${buf.length} bytes${payload.image_name ? ` from bridge /images/${payload.image_name}` : ' b64 fallback'}）`);
+      } catch (e) { logErr(`图片存盘失败：${e?.message || e}`); text += `\n\n[飞书图片获取失败：${e?.message || e}——图片未送达]`; }
     }
     // ★ 2026-12-30 协作格式化器：[COLLAB:...]/[REPLY:...] 改写成明确指令再喂模型——
     //   协议随消息走，目标侧模型不需要预先「知道」协议（以前是裸文本 ✗）
     const fmt = formatCollabMessage(text);
+    // ★ collab 默认关闭 gate（2026-12-31 用户规则）：关闭时入站 collab/followup/reply 一律不注入——
+    //   拒绝原因经 inject 回执同步回发起方（零污染）；reply 只吞不注（对侧可能也关了）
+    if (!collabEnabled && (fmt.kind === 'collab' || fmt.kind === 'followup' || fmt.kind === 'reply')) {
+      logErr(`collab disabled: inbound ${fmt.kind} ${fmt.id || ''} rejected, not injected`);
+      return { status: 200, body: { ok: true, handled: true, reply: `对端 ${WORKSPACE} 的 collab 默认关闭（打开：/feishu-sync collab-on），协作消息不被接收、不注入上下文` } };
+    }
     if (fmt.kind === 'reply') collabMarkReplied(fmt.id);   // 回复到达 ≠ 完成：进 awaiting-eval 等目标评估
     text = fmt.text;
     // ★ 手机发 `/命令`：prompt() 只派发**扩展命令**，/name /new /model 这些是 UI/RPC 层的 →
@@ -1200,7 +1220,7 @@ export default function (pi) {
             mirrorWindowMin: MIRROR_MIN,
             lastInjectedAt: lastInjectedAt ? new Date(lastInjectedAt).toISOString() : null,
             pid: process.pid,
-            clientVersion: '20261230-A.8',   // ★ 滚动更新版本标记（A.8=Round B.2：注册签名自证 reg-v1+端点公钥绑定+发现去 token 广播）
+            clientVersion: '20270101-A.9',   // ★ 滚动更新版本标记（A.9=collab默认关+图片LAN共享目录(/images自取)+端口占用防线+req.method修复；与A.8同串不同字节→按串区分字节）
             chatId: chatId ? chatId.slice(0, 12) + '…' : null,
           }),
         );
@@ -1275,9 +1295,10 @@ export default function (pi) {
               const plain = Buffer.concat([decipher.update(ct), decipher.final()]);
               payload = JSON.parse(plain.toString('utf8'));
               // ★ 2026-12-30 审计修复 P1：密文内的图片还原为顶层字段（下游消费 image_b64）
-              if (payload.image && payload.image.b64) {
-                payload.image_b64 = payload.image.b64;
+              if (payload.image && (payload.image.b64 || payload.image.name)) {
+                payload.image_b64 = payload.image.b64 || '';
                 payload.image_mime = payload.image.mime;
+                payload.image_name = payload.image.name || '';
                 delete payload.image;
               }
             } catch (e) {
@@ -1586,7 +1607,9 @@ export default function (pi) {
               if (gm) { goal = gm[1].trim(); task = taskAll.slice(0, gm.index).trim(); }
               if (!task) {
                 out = '任务正文为空（goal: 前面的文字才是任务）\n用法：/feishu-sync collab <目标[:端口]> <任务> goal:<完成标准>';
-              } else try {
+              } else if (!collabEnabled) {
+              out = 'collab 默认关闭（防上下文污染）。确需发起协作：先 /feishu-sync collab-on 打开，再 /feishu-sync collab <目标[:端口]> <任务> goal:<完成标准>';
+            } else try {
                 const collabId = `collab_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
                 // ★ 嵌入自身端口（ws:port）：对方回复时精确制导，同名 workspace 不投错
                 const fromWs = bound ? `${WORKSPACE}:${bound}` : WORKSPACE;
@@ -1663,6 +1686,12 @@ export default function (pi) {
             if (!e) out = cid ? `没有 ${cid} 的状态` : '用法：/feishu-sync collab-cancel <collab_id>';
             else if (e.status === 'done') out = `${cid} 已完成，不能取消`;
             else { e.status = 'cancelled'; e.lastEventAt = Date.now(); out = `协作 ${cid} 已取消（不再提醒）`; }
+          }
+          else if (sub === 'collab-on') {
+            collabEnabled = true; out = `✅ collab 已打开（仅本会话，内存态；/reload 后回到默认关闭）。存量任务记录：${collabState.size} 条`;
+          }
+          else if (sub === 'collab-off') {
+            collabEnabled = false; out = `🚫 collab 已关闭：入站协作消息将拒收不注入、巡检提醒暂停；存量任务状态保留：${collabState.size} 条`;
           }
           else if (sub === 'collab-status') {
             // ★ 2026-12-30 新增：查看协作任务状态

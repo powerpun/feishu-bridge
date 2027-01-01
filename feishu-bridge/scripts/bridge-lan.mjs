@@ -218,7 +218,7 @@ export function verifyCanonical(publicKeyPem, canonical, sigB64) {
  *   handlers: { onRegister, onPull, onSend, onInject, stats }
  *   authTokens: Map<token, workspace> 或 null（null=不鉴权，仅供测试）
  */
-export function startHttp({ port = HTTP_PORT, handlers = {}, authTokens = null, lanAgents = null, bridgeKey = null } = {}) {
+export function startHttp({ port = HTTP_PORT, handlers = {}, authTokens = null, lanAgents = null, bridgeKey = null, lanInboxPush = null, imageDir = null } = {}) {
   // ★ B-16(c)-3：/pull 按来源 IP 并发计数（srcIp → n），超限 429——必须在 startHttp 层（每桥一份）；
   //   放进 per-request handler 会每请求新建 Map → 计数永不累积（2026-12-30 实测踩过）
   const pullConcurrent = new Map();
@@ -414,6 +414,7 @@ export function startHttp({ port = HTTP_PORT, handlers = {}, authTokens = null, 
       //   原来只按 workspace 名查找，多个同名时只取第一个
       //   现在支持 to_workspace:port 格式（如 temp:8901）
       let targetAgent = null;
+      let targetKey = null;
       let targetPort = null;
       const wsPortMatch = toWs.match(/^([^:]+):(\d+)$/);
       if (wsPortMatch) {
@@ -423,7 +424,7 @@ export function startHttp({ port = HTTP_PORT, handlers = {}, authTokens = null, 
         for (const [ipPort, v] of lanAgents) {
           const port = ipPort.split(':')[1];
           if (port === targetPort && String(v.workspace || '').toLowerCase() === wsName.toLowerCase()) {
-            targetAgent = v;
+            targetAgent = v; targetKey = ipPort;
             break;
           }
         }
@@ -434,7 +435,7 @@ export function startHttp({ port = HTTP_PORT, handlers = {}, authTokens = null, 
         for (const [ipPort, v] of lanAgents) {
           if (String(v.workspace || '').toLowerCase() === toWs.toLowerCase()) exactCands.push({ ipPort, v });
         }
-        if (exactCands.length === 1) targetAgent = exactCands[0].v;
+        if (exactCands.length === 1) { targetAgent = exactCands[0].v; targetKey = exactCands[0].ipPort; }
         else if (exactCands.length > 1) {
           return json(409, { error: `target '${toWs}' ambiguous: ${exactCands.map((c) => c.ipPort).join(', ')} — use workspace:port` });
         }
@@ -449,7 +450,7 @@ export function startHttp({ port = HTTP_PORT, handlers = {}, authTokens = null, 
             if (al === toLow || al.endsWith('.' + toLow)) cands.push({ ipPort, v });
           }
           if (cands.length === 1) {
-            targetAgent = cands[0].v;
+            targetAgent = cands[0].v; targetKey = cands[0].ipPort;
           } else if (cands.length > 1) {
             return json(409, { error: `target '${toWs}' ambiguous: ${cands.map((c) => c.ipPort).join(', ')} — use workspace:port` });
           }
@@ -513,10 +514,34 @@ export function startHttp({ port = HTTP_PORT, handlers = {}, authTokens = null, 
         // ★ 2026-12-30 结论3修复：透传 client 结构化信号（deferred=busy挂起将自动reload / reason）——不再是「恒 ok:true+forwarded:true」黑箱
         return json(200, { ok: true, forwarded: true, deferred: body.deferred === true, reason: body.reason || undefined, reply: body.reply || '' });
       } catch (e) {
+        // ★ 2026-12-31: 推送失败（如 macOS 本地网络权限拦桥进程出站）→ 回退拉取队列（对端主动长轮询取走，方向=机器→桥，不受权限影响）
+        if (lanInboxPush && targetKey) {
+          try {
+            lanInboxPush(targetKey, { text, chatId: b.chat_id || 'pi-to-pi' });
+            console.error(`[bridge-lan] pi-to-pi 推送失败(${e.message}) → 已入队拉取队列 key=${targetKey}`);
+            return json(200, { ok: true, deferred: true, queued: true, reply: `推送失败（${e.message}）——已入队拉取队列，对端客户端稍后自动取走` });
+          } catch (e2) { /* 入队失败 → 落回 502 */ }
+        }
+        console.error(`[bridge-lan] pi-to-pi 转发失败：${e.message}`);
         return json(502, { error: `forward failed: ${e.message}` });
       }
     }
     
+    // ★ 2026-12-31 LAN 共享图片目录：GET /images/<name>（Bearer 必需=任意有效 token；pi 自取，替代 b64 内联大载荷）
+    // ★ 2026-12-31 fix: url.method 恒 undefined（URL 对象无 method）→ 用 req.method（否则整块死代码，请求落穿 web-config「未登录」）
+    if (url.pathname.startsWith('/images/') && req.method === 'GET') {
+      if (!requireAuth(null)) return;
+      if (!imageDir) return json(404, { error: 'images not configured' });
+      const imgName = decodeURIComponent(url.pathname.slice('/images/'.length));
+      if (!/^[A-Za-z0-9._-]+$/.test(imgName) || imgName.includes('..')) return json(400, { error: 'bad name' });
+      const imgFile = path.join(imageDir, imgName);
+      if (!fs.existsSync(imgFile)) return json(404, { error: 'not found' });
+      const imgExt = imgName.split('.').pop().toLowerCase();
+      const imgCT = imgExt === 'png' ? 'image/png' : imgExt === 'gif' ? 'image/gif' : imgExt === 'webp' ? 'image/webp' : imgExt === 'bmp' ? 'image/bmp' : 'image/jpeg';
+      res.writeHead(200, { 'Content-Type': imgCT, 'Cache-Control': 'private, max-age=3600' });
+      res.end(fs.readFileSync(imgFile));
+      return;
+    }
     if (url.pathname === '/register' && req.method === 'POST') {
       const b = await body(); if (!b) return;
       // ★ Round B.2 (H-2, 2026-12-30 用户拍板): 注册自证——签名注册（A.8+）无需共享 token。

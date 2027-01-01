@@ -1,5 +1,18 @@
 # Changelog
 
+## 2027-01-01 — A.9 in-place update / image verified, collab off by default
+
+- Replaced `feishu-bridge/` files in place with the A.9 package; kept local-only `pack.sh` and `sync-to-mac.sh`.
+- Fixes: Feishu image download endpoint (`im/v1/messages/{message_id}/resources/{image_key}?type=image`),
+  `req.method` check in `/images/` route, offline tombstones + unknown-slash guard + port-takeover refusal
+  to stop misdelivery, pi-to-pi push failure falls back to pull queue.
+- Verified phone-to-pi image delivery: bridge stores images in a configurable LAN directory
+  (`PI_FEISHU_IMAGE_DIR`), serves `GET /images/<name>`, pi fetches and passes the local path to the model.
+- `collab` is now **disabled by default** to avoid polluting conversations via misdelivery;
+  enable explicitly with `/feishu-sync collab-on` (in-memory, resets on `/reload`).
+- Updated `reg-test.mjs` version assertion from A.8 to A.9; sanitized dev paths/host identifiers and
+  kept standard MIT license; excluded `LESSONS.md`.
+
 ## 2026-12-30 — A.8 in-place update / Pi-to-Pi collaboration
 
 - Replaced the corresponding files in `feishu-bridge/` with the 2026-12-30 A.8 client package:

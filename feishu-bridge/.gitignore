@@ -1,0 +1,12 @@
+# runtime artifacts (never commit)
+logs/
+node_modules/
+.DS_Store
+.pi/
+.state/
+
+# secrets & credentials — never commit
+.secrets/
+set-bridge-token.sh
+*.bak
+*.bak.*

@@ -1,0 +1,11 @@
+{
+  "appId": "<cli_a...>",
+  "appSecret": "<fill me>",
+  "defaultChatId": "<oc_...>",
+  "allow": ["<open_id of first user>"],
+  "autoEnroll": false,
+  "requireAddress": true,
+  "unaddressedHint": true,
+  "mirror": true,
+  "mirrorMode": "all"
+}

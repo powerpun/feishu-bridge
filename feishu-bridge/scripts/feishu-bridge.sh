@@ -14,6 +14,8 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SECRETS="$HERE/../.secrets"
+# ★ 2026-12-31: 本机环境扩展（.secrets/env.sh 不入仓/不分发；例 PI_FEISHU_IMAGE_DIR 共享图片目录）
+if [ -f "$SECRETS/env.sh" ]; then . "$SECRETS/env.sh"; fi
 DEPS="$HERE/im-bridge-deps"
 LOG_FILE="$SECRETS/im-bridge.log"
 PORT_NOTE="无端口（WS 长连接，出站）"

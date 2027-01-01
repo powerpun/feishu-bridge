@@ -1,6 +1,6 @@
 # feishu-bridge · Client 接入指南
 
-> **状态：alpha / 自托管（2026-12-30 A.8）**。仅在个人局域网内、Win / macOS / Linux 上测试过，网桥部署在 Mac；**多账户场景未深入测试**。仅建议在可信局域网内自用；安全边界见第 8 节及仓库根 [SECURITY.md](../SECURITY.md)。
+> **状态：alpha / 自托管（2027-01-01 A.9）**。仅在个人局域网内、Win / macOS / Linux 上测试过，网桥部署在 Mac；**多账户场景未深入测试**。仅建议在可信局域网内自用；安全边界见第 8 节及仓库根 [SECURITY.md](../SECURITY.md)。
 
 > 本文档讲**一台新机器怎么接进飞书桥**（client 侧）。
 > 桥（server）已在 mac 跑着（`up.sh`，一个局域网只一个桥），client **不碰桥、不起桥、不配飞书凭据**。
@@ -212,7 +212,6 @@ pi 本身不会定时任务，client 要后台常驻有三个办法：
 [MIT](../LICENSE) · Copyright (c) 2026 feishu-bridge contributors
 
 No additional restriction; see [`LICENSE`](LICENSE) (same MIT text as the repository root).
-
 
 ---
 

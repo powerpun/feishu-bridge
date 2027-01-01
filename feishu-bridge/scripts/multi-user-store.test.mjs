@@ -1,15 +1,20 @@
 // PURPOSE test multi-user-store (scrypt hash + reversible encrypt + CRUD + mask) | INPUT none | OUTPUT pass/fail | VERIFY node skills/feishu-bridge/scripts/multi-user-store.test.mjs | FITS multi-user bridge round 1 verification | SCOPE project-local
-import {
-  hashPassword, verifyPassword, encryptSecret, decryptSecret, maskSecret,
-  addUser, getUser, updateUser, deleteUser, listUsers, authenticate, getPlainAppSecret,
-} from './multi-user-store.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
 // 用临时目录隔离测试（不污染真实 .secrets）
+// ★ 审计修复（真实 bug，审计未点名）：必须动态 import——ESM 静态 import 提升早于环境变量赋值，
+//   multi-user-store 模块求值时 SECRETS_DIR 就读成真实 .secrets → 本文件每跑一次往真实 store 写 4 个测试用户
+//   （实证：真实 .secrets/feishu-users.json 曾积压 32 个 testuser_/auth_/authf_/upd_ 用户，全部来自此文件）
 const TEST_SECRETS = path.join(process.cwd(), '.pi', 'scratch', 'tmp', 'mu-test-secrets');
 fs.rmSync(TEST_SECRETS, { recursive: true, force: true });
 fs.mkdirSync(TEST_SECRETS, { recursive: true });
+process.env.PI_FEISHU_SECRETS = TEST_SECRETS;
+
+const {
+  hashPassword, verifyPassword, encryptSecret, decryptSecret, maskSecret,
+  addUser, getUser, updateUser, deleteUser, listUsers, authenticate, getPlainAppSecret,
+} = await import('./multi-user-store.mjs');
 
 let pass = 0, fail = 0;
 function t(name, fn) {
@@ -74,7 +79,6 @@ t('maskSecret 短密钥也脱敏', () => {
 });
 
 console.log('== 用户 CRUD ==');
-// 注意：addUser 等用真实 SECRETS_DIR，这里测逻辑正确性（会写真实文件，测完清理）
 t('addUser + getUser', () => {
   const u = addUser('testuser_' + Date.now(), 'pw123', 'cli_test123', 'secret_xyz');
   assert(u.username.startsWith('testuser_'), 'username');
@@ -135,6 +139,28 @@ t('addUser 重名报错', () => {
   try { addUser(name, 'pw2', 'cli_b', 'sec_b'); } catch { threw = true; }
   assert(threw, 'should throw on dup');
   deleteUser(name);
+});
+
+console.log('== addUser 用户名白名单（审计 P1-1：防存储型 XSS 源头）==');
+t('拒绝 HTML 元字符用户名', () => {
+  let threw = false;
+  try { addUser('<img src=x onerror=alert(1)>', 'pw123456', 'cli_x', 'sec'); } catch { threw = true; }
+  assert(threw, 'should reject <img...>');
+});
+t('接受中文用户名（不改用户习惯）', () => {
+  const u = addUser('关羽', 'pw123456', 'cli_x', 'sec');
+  eq(u.username, '关羽');
+  deleteUser('关羽');
+});
+t('拒绝超 32 字符用户名', () => {
+  let threw = false;
+  try { addUser('a'.repeat(33), 'pw123456', 'cli_x', 'sec'); } catch { threw = true; }
+  assert(threw, 'should reject long');
+});
+t('接受 字母数字_-.', () => {
+  const u = addUser('User-1.a_b', 'pw123456', 'cli_x', 'sec');
+  eq(u.username, 'User-1.a_b');
+  deleteUser('User-1.a_b');
 });
 
 console.log(`\n== 结果：${pass} 通过，${fail} 失败 ==`);

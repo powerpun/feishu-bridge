@@ -1,0 +1,13 @@
+# 用途 | harness 发行包 docker 验证: 零依赖跑 feishu-sync 注入端点 | 验证完 docker rm 删除
+# 轻量: node:20-slim + 复制扩展+client脚本 + 起注入端点 + curl /health
+# build context = skill 目录 (skills/feishu-bridge/)
+FROM node:22-slim
+WORKDIR /verify
+# build context 是 skill 目录, 直接 COPY 相对路径
+COPY extensions/ /verify/extensions/
+COPY scripts/client/ /verify/scripts/client/
+# 零外部依赖验证: feishu-sync.ts 只用 node 内置模块, 不需要 npm install
+ENV PI_BRIDGE_URL=http://127.0.0.1:1
+ENV PI_FEISHU_INJECT_PORT=8899
+EXPOSE 8899
+CMD ["node", "--experimental-strip-types", "/verify/scripts/client/client.mjs", "serve", "--cwd", "/verify"]

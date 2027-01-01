@@ -271,8 +271,37 @@ function fmtSessions(list) {
 /** 路由：`@名字 问题` → 名字匹配 workspace/cwd；无前缀 → 心跳最新的会话
  *  ★ P1-0b：extraSessions = 跨机 lanAgents 转成的 session 形状（{workspace,alias,cwd,port}），
  *    合并进匹配源 → 手机 @别名 能命中跨机会话（之前只查本机 liveSessions ✗） */
+// ★ F1/F2（2026-12-31 用户实测错投）：离线墓碑——摘除时记录同名/别名；歧义判定必须计入离线注册。
+//   用户规则：「无法送达就汇报无法送达，不能发错窗口」→ 活+离线同名=歧义候选；仅离线=明确报无法送达。
+const agentTombstones = new Map();
+function recordTombstone(ipPort, v) {
+  agentTombstones.set(ipPort, { ipPort, workspace: v.workspace || '', alias: v.alias || '', injectUrl: v.injectUrl || '', port: String(v.injectUrl || '').match(/:(\d+)/)?.[1] || '', lastSeen: Date.now() });
+}
+function tombstoneMatches(word) {
+  const w = String(word || '').toLowerCase();
+  const hits = [];
+  for (const t of agentTombstones.values()) {
+    const a = String(t.alias || '').toLowerCase();
+    const short = a.includes('.') ? a.slice(a.indexOf('.') + 1) : a;
+    const ws = String(t.workspace || '').toLowerCase();
+    if (ws === w || a === w || (short && short === w)) hits.push(t);
+  }
+  return hits;
+}
+function mergeTombstones(live) {
+  const out = [...live];
+  const seen = new Set(live.map((s) => String(s.workspace || '') + ':' + String(s.port || '')));
+  for (const [ipPort, t] of agentTombstones) {
+    const key = String(t.workspace || '') + ':' + String(t.port || '');
+    if (seen.has(key)) continue;
+    out.push({ workspace: t.workspace, alias: t.alias, cwd: '', port: t.port, ipPort, injectUrl: t.injectUrl, beat: t.lastSeen, offline: true });
+  }
+  return out;
+}
+
 function pickTarget(raw, extraSessions = []) {
-  const sessions = [...liveSessions(), ...extraSessions];
+  const sessions = mergeTombstones([...liveSessions(), ...extraSessions]);
+  const deliverable = sessions.filter((s) => !s.offline);
   const m = /^@([^\s]+)[\s:：]+([\s\S]+)$/.exec(String(raw || '').trim());
   if (m) {
     // ★ 2026-12-30 修复（用户实测：发给关羽→投到硬盘整理）：重名歧义检测（用户规则「必须指定」）。
@@ -296,16 +325,21 @@ function pickTarget(raw, extraSessions = []) {
         : (w === word || a === word || (short && short === word));
       if (hit) exactHits.push(s);
     }
-    if (exactHits.length > 1) {
+    if (exactHits.length > 1 || exactHits.some((s) => s.offline)) {
+      // ★ F1：活+离线同名也算歧义——绝不静默投给独活者（2026-12-31 用户实测：@temp 错投刘备）
       return { text: m[2].trim(), session: null, missed: null, sessions, addressed: true, ambiguous: exactHits, ambiguousWord: m[1] };
     }
     if (exactHits.length === 1) {
-      return { text: m[2].trim(), session: exactHits[0], missed: null, sessions, addressed: true };
+      return { text: m[2].trim(), session: exactHits[0], missed: null, sessions, addressed: true, workspace: exactHits[0].workspace };
+    }
+    const offHits = tombstoneMatches(m[1]);
+    if (offHits.length) {
+      return { text: m[2].trim(), session: null, missed: m[1], sessions, addressed: true, offlineWord: m[1], offlineHits: offHits };
     }
     // 顺序：别名精确 > 去掉 workspace 前缀 > workspace+名字 > 工作区包含 > cwd 包含
     // （改名支持 `@skills.pdf` 和 `@pdf` 两种写法 —— 同目录多会话切片时必须能精确点名 ✓）
-    const hit = matchSession(sessions, m[1]);
-    return { text: m[2].trim(), session: hit || null, missed: hit ? null : m[1], sessions, addressed: true };
+    const hit = matchSession(deliverable, m[1]);
+    return { text: m[2].trim(), session: hit || null, missed: hit ? null : m[1], sessions, addressed: true, workspace: hit ? hit.workspace : null };
   }
   const t = String(raw || '').trim();
   // ★ P1-1b 免 @ 对号入座：首词与已注册别名做**单向多字前缀匹配**（用户不想打 @ 弹窗，语音场景尤其）
@@ -341,8 +375,11 @@ function pickTarget(raw, extraSessions = []) {
     }
     if (uniqPref.length === 1) {
       const { s: aliasHit, l: hitLen } = uniqPref[0];
+      if (aliasHit.offline) {
+        return { text: t, session: null, missed: firstWord, sessions, addressed: true, offlineWord: firstWord, offlineHits: [aliasHit] };
+      }
       const rest = t.slice(hitLen).replace(/^[\s:：，、,;；。]+/, '');
-      return { text: rest, session: aliasHit, missed: null, sessions, addressed: true, noAt: true };
+      return { text: rest, session: aliasHit, missed: null, sessions, addressed: true, noAt: true, workspace: aliasHit.workspace };
     }
     if (uniqPref.length > 1) {
       return { text: t, session: null, missed: null, sessions, addressed: true, ambiguous: uniqPref.map((h) => h.s), ambiguousWord: firstWord };
@@ -362,11 +399,18 @@ function pickTarget(raw, extraSessions = []) {
         const short = a.includes('.') ? a.slice(a.indexOf('.') + 1) : a;
         return w === word || a === word || (short && short === word);
       });
-      if (hits.length === 1) {
+      if (hits.length === 1 && !hits[0].offline) {
         return { text: (sm[2] || '').trim(), session: hits[0], missed: null, sessions, addressed: true, slashAddr: true };
       }
       if (hits.length > 1) {
         return { text: (sm[2] || '').trim(), session: null, missed: null, sessions, addressed: true, ambiguous: hits, ambiguousWord: sm[1] };
+      }
+      if (hits.length === 1 && hits[0].offline) {
+        return { text: (sm[2] || '').trim(), session: null, missed: sm[1], sessions, addressed: true, offlineWord: sm[1], offlineHits: hits };
+      }
+      if (hits.length === 0) {
+        // ★ F3：未知斜杠不再静默投 sessions[0]（心跳最新）
+        return { text: (sm[2] || '').trim(), session: null, missed: sm[1], sessions, addressed: true, unknownSlash: true };
       }
       // ★ /temp:8900 端口写法：matchSession 已支持端口精确定位
       if (/^[^:]+:\d+$/.test(word)) {
@@ -626,9 +670,11 @@ async function doRun(Lark) {
   });
   const reply = makeSender(Lark, client);
 
-  // ★ 2026-12-28 图片下载：飞书 image_key → base64（合并发送的前提）
-  //   飞书 API: GET /open-apis/im/v1/images/{image_key}，带 tenant_access_token
-  async function downloadImage(imageKey) {
+  // ★ 2026-12-31 图片下载修正：消息图片正确端点 = im/v1/messages/{message_id}/resources/{image_key}?type=image
+  //   （旧端点 im/v1/images/{key} 实测 HTTP 400——23:11:56 日志）；下载后存盘 IMAGE_DIR（LAN 共享目录，桥 /images/<name> 供给，pi 自取）
+  // ★ 2026-12-31 共享图片目录可配（PI_FEISHU_IMAGE_DIR，Mac 生产=/path/to/feishu-images）；默认落 SECRETS/images
+  const IMAGE_DIR = process.env.PI_FEISHU_IMAGE_DIR || path.join(SECRETS, 'images');
+  async function downloadImage(messageId, imageKey) {
     if (!imageKey) return null;
     try {
       // 换 tenant_access_token
@@ -642,15 +688,23 @@ async function doRun(Lark) {
       const token = tj.tenant_access_token;
       if (!token) { log(`图片下载失败：换 token 失败 ${tj.code} ${tj.msg}`); return null; }
       // 下载图片二进制
-      const ir = await fetch(`https://open.feishu.cn/open-apis/im/v1/images/${encodeURIComponent(imageKey)}`, {
+      const ir = await fetch(`https://open.feishu.cn/open-apis/im/v1/messages/${encodeURIComponent(messageId || '')}/resources/${encodeURIComponent(imageKey)}?type=image`, {
         headers: { Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(15000),
       });
       if (!ir.ok) { log(`图片下载失败：HTTP ${ir.status}`); return null; }
       const buf = Buffer.from(await ir.arrayBuffer());
       const mimeType = ir.headers.get('content-type') || 'image/jpeg';
-      log(`图片下载成功：${imageKey} → ${buf.length} bytes (${mimeType})`);
-      return { b64: buf.toString('base64'), mimeType, size: buf.length };
+      // ★ 2026-12-31 存盘 LAN 共享图片目录（文件名=净化 imageKey+扩展名；唯一键天然不冲突；重启不丢=可稍后引用）
+      let name = '';
+      try {
+        fs.mkdirSync(IMAGE_DIR, { recursive: true });
+        const ext = mimeType.includes('png') ? 'png' : mimeType.includes('gif') ? 'gif' : mimeType.includes('webp') ? 'webp' : mimeType.includes('bmp') ? 'bmp' : 'jpg';
+        name = String(imageKey).replace(/[^A-Za-z0-9._-]/g, '_') + '.' + ext;
+        fs.writeFileSync(path.join(IMAGE_DIR, name), buf);
+      } catch (e) { log(`⚠️ 图片存盘失败（${e.message}）——继续走 b64 路径`); }
+      log(`图片下载成功：${imageKey} → ${buf.length} bytes (${mimeType})${name ? ` 存盘=${name}` : ''}`);
+      return { b64: buf.toString('base64'), mimeType, size: buf.length, name };
     } catch (e) {
       log(`图片下载异常：${e.message}`);
       return null;
@@ -662,7 +716,7 @@ async function doRun(Lark) {
   const pendingImages = new Map();
   const IMAGE_ASK_TIMEOUT_MS = 60000;  // 60 秒没回复就丢弃
   function cacheImage(messageId, imageKey, chatId, openId) {
-    downloadImage(imageKey).then((img) => {
+    downloadImage(messageId, imageKey).then((img) => {
       if (!img) { log(`图片缓存失败：${imageKey} 下载不到`); return; }
       const timer = setTimeout(() => {
         pendingImages.delete(messageId);
@@ -814,6 +868,7 @@ async function doRun(Lark) {
   //   这里每 60s 探一次每个 lanAgent 的 /health，连续 3 次失败 → 摘除（inbox 保留，可 pull 兜底）。
   const AGENT_TTL_MS = 15 * 60 * 1000;
   const sweepAgents = async () => {
+    for (const [k, t] of [...agentTombstones]) { if (Date.now() - (t.lastSeen || 0) > 2 * 3600 * 1000) agentTombstones.delete(k); }
     for (const [ws, v] of [...lanAgents.entries()]) {
       let ok = false;
       try {
@@ -824,8 +879,9 @@ async function doRun(Lark) {
       if (ok) { v.fail = 0; v.at = Date.now(); continue; }
       v.fail = (v.fail || 0) + 1;
       if (v.fail >= 3 || Date.now() - (v.at || 0) > AGENT_TTL_MS) {
+        recordTombstone(ws, v);
         lanAgents.delete(ws);
-        log(`摘除失效 agent：${ws}（${v.injectUrl}，连续 ${v.fail} 次探活失败）`);
+        log(`摘除失效 agent：${ws}（${v.injectUrl}，连续 ${v.fail} 次探活失败）→ 留墓碑2h（供歧义判定）`);
       }
     }
   };
@@ -923,6 +979,18 @@ async function doRun(Lark) {
     //   旧代码 bridge-lan.mjs 引用未定义的 lanAgents → ReferenceError → 请求挂死
     lanAgents,
     // ★ Round B Step1/2：桥身份密钥（/pi-to-pi 投递签名 + 验签；register/发现应答公布公钥）
+    // ★ 2026-12-31: /pi-to-pi 推送失败回退——按目标 ipPort 入队拉取队列（对端长轮询取走；ipPort 级键=端点隔离，同名不误拉）
+    lanInboxPush: (ipPort, it) => {
+      const arr = lanInbox.get(ipPort) || [];
+      if (arr.length >= INBOX_MAX) throw new Error('queue full');
+      const id = ++msgIdCounter;
+      arr.push({ id, text: String(it.text || ''), chatId: it.chatId || undefined, createdAt: Date.now(), leasedAt: null, ackedAt: null });
+      lanInbox.set(ipPort, arr);
+      log(`入队 pi-to-pi 消息 ${id} → key=${ipPort} (queued=${arr.length})`);
+      scheduleSnapshot();
+      return id;
+    },
+    imageDir: IMAGE_DIR,
     bridgeKey: BRIDGE_KEY,
     handlers: {
       // ★ Round B.2 (H-2): ipPort → 端点绑定公钥（注册签名门用绑定公钥验签，防注入劫持）
@@ -1059,6 +1127,19 @@ async function doRun(Lark) {
         if (sameName.length) {
           nameConflict = { workspace: ws, others: sameName };
           log(`⚠️ 工作区重名：同时在两台机器发现重名「${ws}」工作区（${sameName.join(' / ')} / ${ipPort}），为避免冲突请注意区分，建议设置好别名（/feishu-sync alias）`);
+        }
+        // ★ 2026-12-31 端口占用防线（错投根因之一，09:31 实测）：同 ipPort 键下已有不同 workspace → 拒绝注册。
+        //   污染模式：peer reload-self 后旧端口未释放 → client 换端口重注册 → 顶掉同键他人条目 →
+        //   名字解析指向错误 URL → 消息错投窗口（受害者心跳重注册后自愈，窗口期几十秒——正是『偶发错投』的形态）。
+        //   同 workspace 自覆盖（重注册/端口不变）放行；异 workspace 抢活端口 = 冲突 → fail-closed 拒绝。
+        const occ = lanAgents.get(ipPort);
+        if (occ && String(occ.workspace || '') !== ws) {
+          const occAge = Date.now() - Number(occ.at || 0);
+          if (occAge < AGENT_TTL_MS) {
+            log(`⚠️ 拒绝注册（端口占用）：${ipPort} 已被「${occ.workspace}」占用（${Math.round(occAge/1000)}s 前活跃），「${ws}」抢注 → 拒绝（防条目污染错投）`);
+            return { ok: false, error: `port ${ipPort} already bound to workspace '${occ.workspace}' — refusing takeover by '${ws}' (client must register its own port)` };
+          }
+          log(`ℹ️ 端口接管：${ipPort} 原 occupant「${occ.workspace}」已过期（${Math.round(occAge/60000)} 分钟前）→ 「${ws}」接管`);
         }
         lanAgents.set(ipPort, {
           workspace: ws,   // ★ 显示名/路由匹配用纯 workspace 名
@@ -1260,7 +1341,7 @@ async function doRun(Lark) {
           if (parentId && pendingImages.has(parentId)) {
             const img = resolvePendingImage(parentId);
             if (img) {
-              imagePayload = { b64: img.b64, mimeType: img.mimeType };
+              imagePayload = { b64: img.b64, mimeType: img.mimeType, name: img.name || '' };
               log(`引用回复配对成功：parent=${parentId} → 图片 ${img.imageKey} + 文字「${text.slice(0,40)}」`);
             }
           }
@@ -1316,7 +1397,7 @@ async function doRun(Lark) {
             if (rec.chatId === chatId && rec.createdAt > recentTs) { recentTs = rec.createdAt; recentImg = { mid, ...rec }; }
           }
           if (recentImg && Date.now() - recentImg.createdAt < IMAGE_ASK_TIMEOUT_MS) {
-            imagePayload = { b64: recentImg.b64, mimeType: recentImg.mimeType };
+            imagePayload = { b64: recentImg.b64, mimeType: recentImg.mimeType, name: recentImg.name || '' };
             resolvePendingImage(recentImg.mid);
             log(`状态机配对：chat=${chatId} 最近图片 ${recentImg.imageKey} + 文字「${text.slice(0,40)}」`);
           }
@@ -1340,8 +1421,8 @@ async function doRun(Lark) {
         // ★ 2026-12-30 同名斜杠寻址：/temp 命中两个 temp → 不猜目标，列候选要精确指定
         if (route.ambiguous) {
           const ex = (s) => '@' + s.workspace + (s.port ? ':' + s.port : '');
-          const list = route.ambiguous.map((s) => `  ${ex(s)}${s.alias ? '（别名 ' + s.alias + '）' : ''}`).join('\n');
-          const first = route.ambiguous[0];
+          const list = route.ambiguous.map((s) => `  ${ex(s)}${s.alias ? '（别名 ' + s.alias + '）' : ''}${s.offline ? ` ⛔离线（最后在线 ${Math.max(1, Math.round((Date.now() - (s.beat || 0)) / 60000))} 分钟前）` : ''}`).join('\n');
+          const first = route.ambiguous.find((s) => !s.offline) || route.ambiguous[0];
           await reply(chatId, '同名会话', `「${route.ambiguousWord}」匹配到 ${route.ambiguous.length} 个会话：\n${list}\n\n带端口精确指定，如：${ex(first)} 你的问题`);
           return;
         }
@@ -1475,6 +1556,19 @@ async function doRun(Lark) {
         // 路由结果已在上面算好（route）
         // ★ BUG-8（2026-12-05 实测）：跨机投递以前是死代码 —— 点名的 workspace 本机没有就直接 return，
         //   lanAgents 那条分支永远走不到 ✗。现在：先查局域网已注册 agent，投递成功就返回。
+        if (route.offlineWord) {
+          // ★ F2（2026-12-31 用户规则）：目标只有离线注册 → 明确报无法送达，拒绝猜投
+          const t0 = (route.offlineHits || [])[0] || {};
+          const where = String(t0.ipPort || String(t0.injectUrl || '').replace(/^http:\/\//, ''));
+          const seen = t0.lastSeen || t0.beat || 0;
+          const ago = seen ? Math.max(1, Math.round((Date.now() - seen) / 60000)) : 0;
+          await reply(chatId, '无法送达', `「${route.offlineWord}」${where ? `（${where}）` : ''} 只有离线注册${ago ? `（最后在线 ${ago} 分钟前）` : ''}——拒绝猜投给其他同名会话。\n可选：等它上线再发 / 用 @在线工作区名 指定别的目标`);
+          return;
+        }
+        if (route.unknownSlash) {
+          await reply(chatId, '未知命令', `没有匹配「/${route.missed}」的会话，不猜投。\n指定会话用：@工作区名 或 /工作区名；命令：/ping /who /sessions /aliases /setalias /status /help /switch /resume`);
+          return;
+        }
         if (route.missed) {
           // ★ B-6 修复：裸名跨机查找先判唯一——同名多 agent → 返回候选，绝不猜
           const missedCands = lanMatchesByName(route.missed);
@@ -1540,7 +1634,8 @@ async function doRun(Lark) {
               log('局域网 agent 投递失败，回退本地：' + route.workspace);
             }
             // ★ BUG-07 修复：入队时携带 session_id（如果目标 agent 有注册 session）
-            const targetWs = String(route.workspace || 'default');
+            const targetWs = String(route.workspace || '');
+            if (!targetWs) { await reply(chatId, '无法定位目标', '没有解析出目标工作区，拒绝入队 default 队列（防错投）。请用 工作区名:端口 指定，如 temp:8900'); return; }
             const targetAgent = lanMatchesByName(targetWs)[0];   // ★ B-6：唯一性已由上方 guard 保证，这里只取单命中
             const targetSession = targetAgent ? targetAgent.session : '';
             // ★ 2026-12-28 入队 key 改 ip:port（从目标 agent 的 injectUrl 提取；拿不到回退纯 ws）
